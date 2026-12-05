@@ -16,7 +16,26 @@ internal static class NativeMethods
     internal const int WM_KEYDOWN = 0x0100;
     internal const int WM_KEYUP = 0x0101;
     internal const int WM_CHAR = 0x0102;
+    internal const int WM_GETICON = 0x007F;
     internal const int WM_MOUSEMOVE = 0x0200;
+
+    internal const int ICON_SMALL = 0;
+    internal const int ICON_BIG = 1;
+    internal const int ICON_SMALL2 = 2;
+    internal const int GCLP_HICON = -14;
+    internal const int GCLP_HICONSM = -34;
+    internal const uint SMTO_ABORTIFHUNG = 0x0002;
+    internal const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    internal const uint TOKEN_QUERY = 0x0008;
+    internal const int TokenIntegrityLevel = 25;
+    internal const int ERROR_ACCESS_DENIED = 5;
+    internal const uint SECURITY_MANDATORY_MEDIUM_RID = 0x2000;
+    internal const uint SECURITY_MANDATORY_HIGH_RID = 0x3000;
+    internal const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+    internal const uint EVENT_SYSTEM_MOVESIZESTART = 0x000A;
+    internal const uint EVENT_SYSTEM_MOVESIZEEND = 0x000B;
+    internal const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+    internal const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
     internal const int WM_LBUTTONDOWN = 0x0201;
     internal const int WM_LBUTTONUP = 0x0202;
     internal const int WM_RBUTTONDOWN = 0x0204;
@@ -69,6 +88,7 @@ internal static class NativeMethods
     internal const int SWP_NOZORDER = 0x0004;
     internal const int SWP_NOACTIVATE = 0x0010;
     internal const int SWP_SHOWWINDOW = 0x0040;
+    internal const int SWP_NOCOPYBITS = 0x0100;
     internal const int SWP_NOOWNERZORDER = 0x0200;
 
     internal const uint CWP_SKIPINVISIBLE = 0x0001;
@@ -121,6 +141,10 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool IsZoomed(IntPtr hWnd);
 
     [DllImport("user32.dll")]
     internal static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
@@ -275,9 +299,110 @@ internal static class NativeMethods
     [DllImport("kernel32.dll")]
     internal static extern uint GetCurrentThreadId();
 
+    internal delegate void WinEventDelegate(
+        IntPtr hWinEventHook,
+        uint eventType,
+        IntPtr hwnd,
+        int idObject,
+        int idChild,
+        uint dwEventThread,
+        uint dwmsEventTime);
+
+    [DllImport("user32.dll")]
+    internal static extern IntPtr SetWinEventHook(
+        uint eventMin,
+        uint eventMax,
+        IntPtr hmodWinEventProc,
+        WinEventDelegate lpfnWinEventProc,
+        uint idProcess,
+        uint idThread,
+        uint dwFlags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    internal static extern IntPtr SendMessageTimeout(
+        IntPtr hWnd,
+        uint Msg,
+        IntPtr wParam,
+        IntPtr lParam,
+        uint fuFlags,
+        uint uTimeout,
+        out IntPtr lpdwResult);
+
+    [DllImport("user32.dll", EntryPoint = "GetClassLongPtrW")]
+    private static extern IntPtr GetClassLongPtr64(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll", EntryPoint = "GetClassLongW")]
+    private static extern IntPtr GetClassLong32(IntPtr hWnd, int nIndex);
+
+    internal static IntPtr GetClassLongPtr(IntPtr hWnd, int nIndex) =>
+        IntPtr.Size == 8 ? GetClassLongPtr64(hWnd, nIndex) : GetClassLong32(hWnd, nIndex);
+
+    internal delegate bool EnumChildProc(IntPtr hwnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool EnumChildWindows(IntPtr hWndParent, EnumChildProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    internal static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetTokenInformation(
+        IntPtr tokenHandle,
+        int tokenInformationClass,
+        IntPtr tokenInformation,
+        int tokenInformationLength,
+        out int returnLength);
+
+    [DllImport("advapi32.dll")]
+    private static extern IntPtr GetSidSubAuthorityCount(IntPtr pSid);
+
+    [DllImport("advapi32.dll")]
+    private static extern IntPtr GetSidSubAuthority(IntPtr pSid, uint nSubAuthority);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TOKEN_MANDATORY_LABEL
+    {
+        public IntPtr Sid;
+        public uint Attributes;
+    }
+
+    private static uint _cachedSelfIntegrityRid;
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageNameW(
+        IntPtr hProcess,
+        uint dwFlags,
+        StringBuilder lpExeName,
+        ref uint lpdwSize);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetApplicationUserModelId(
+        IntPtr hProcess,
+        ref uint applicationUserModelIdLength,
+        StringBuilder? applicationUserModelId);
+
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool InvalidateRect(IntPtr hWnd, IntPtr lpRect, [MarshalAs(UnmanagedType.Bool)] bool bErase);
 
     internal static string GetWindowTitle(IntPtr hwnd)
     {
@@ -319,6 +444,24 @@ internal static class NativeMethods
             return string.Empty;
         }
 
+        var hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)processId);
+        if (hProcess != IntPtr.Zero)
+        {
+            try
+            {
+                uint capacity = 1024;
+                var buffer = new StringBuilder((int)capacity);
+                if (QueryFullProcessImageNameW(hProcess, 0, buffer, ref capacity) && capacity > 0)
+                {
+                    return buffer.ToString();
+                }
+            }
+            finally
+            {
+                CloseHandle(hProcess);
+            }
+        }
+
         try
         {
             using var process = Process.GetProcessById(processId);
@@ -328,6 +471,259 @@ internal static class NativeMethods
         {
             return string.Empty;
         }
+    }
+
+    internal static string GetProcessAppUserModelId(int processId)
+    {
+        if (processId <= 0)
+        {
+            return string.Empty;
+        }
+
+        var hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)processId);
+        if (hProcess == IntPtr.Zero)
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            uint length = 0;
+            var rc = GetApplicationUserModelId(hProcess, ref length, null);
+            if (rc != 122 /* ERROR_INSUFFICIENT_BUFFER */ || length == 0 || length > 512)
+            {
+                return string.Empty;
+            }
+
+            var sb = new StringBuilder((int)length);
+            return GetApplicationUserModelId(hProcess, ref length, sb) == 0
+                ? sb.ToString().TrimEnd('\0')
+                : string.Empty;
+        }
+        catch
+        {
+            return string.Empty;
+        }
+        finally
+        {
+            CloseHandle(hProcess);
+        }
+    }
+
+    internal static (IntPtr EffectiveHwnd, int EffectivePid, string ExePath, string AppUserModelId) ResolveApplicationIdentity(
+        IntPtr sourceHwnd,
+        int sourceProcessId)
+    {
+        var exePath = GetProcessExePath(sourceProcessId);
+        var aumid = GetProcessAppUserModelId(sourceProcessId);
+        var effectiveHwnd = sourceHwnd;
+        var effectivePid = sourceProcessId;
+
+        if (sourceHwnd != IntPtr.Zero &&
+            exePath.EndsWith(@"\ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            var hostedChild = IntPtr.Zero;
+            var hostedPid = 0;
+            EnumChildWindows(sourceHwnd, (childHwnd, _) =>
+            {
+                GetWindowThreadProcessId(childHwnd, out var pid);
+                if (pid != 0 && pid != (uint)sourceProcessId)
+                {
+                    hostedChild = childHwnd;
+                    hostedPid = (int)pid;
+                    return false;
+                }
+
+                return true;
+            }, IntPtr.Zero);
+
+            if (hostedPid != 0)
+            {
+                effectiveHwnd = hostedChild;
+                effectivePid = hostedPid;
+                var childExe = GetProcessExePath(hostedPid);
+                if (!string.IsNullOrWhiteSpace(childExe))
+                {
+                    exePath = childExe;
+                }
+
+                var childAumid = GetProcessAppUserModelId(hostedPid);
+                if (!string.IsNullOrWhiteSpace(childAumid))
+                {
+                    aumid = childAumid;
+                }
+            }
+        }
+
+        return (effectiveHwnd, effectivePid, exePath, aumid);
+    }
+
+    internal static IntPtr TryGetWindowIconHandle(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd))
+        {
+            return IntPtr.Zero;
+        }
+
+        if (SendMessageTimeout(hwnd, WM_GETICON, new IntPtr(ICON_BIG), IntPtr.Zero, SMTO_ABORTIFHUNG, 50, out var bigIcon) != IntPtr.Zero &&
+            bigIcon != IntPtr.Zero)
+        {
+            return bigIcon;
+        }
+
+        if (SendMessageTimeout(hwnd, WM_GETICON, new IntPtr(ICON_SMALL2), IntPtr.Zero, SMTO_ABORTIFHUNG, 50, out var small2Icon) != IntPtr.Zero &&
+            small2Icon != IntPtr.Zero)
+        {
+            return small2Icon;
+        }
+
+        var classBig = GetClassLongPtr(hwnd, GCLP_HICON);
+        if (classBig != IntPtr.Zero)
+        {
+            return classBig;
+        }
+
+        if (SendMessageTimeout(hwnd, WM_GETICON, new IntPtr(ICON_SMALL), IntPtr.Zero, SMTO_ABORTIFHUNG, 50, out var smallIcon) != IntPtr.Zero &&
+            smallIcon != IntPtr.Zero)
+        {
+            return smallIcon;
+        }
+
+        return GetClassLongPtr(hwnd, GCLP_HICONSM);
+    }
+
+    internal static uint GetSelfIntegrityRid()
+    {
+        if (_cachedSelfIntegrityRid != 0)
+        {
+            return _cachedSelfIntegrityRid;
+        }
+
+        if (TryGetProcessIntegrityRid(Environment.ProcessId, out var rid, out _))
+        {
+            _cachedSelfIntegrityRid = rid;
+        }
+
+        return _cachedSelfIntegrityRid;
+    }
+
+    internal static bool TryGetProcessIntegrityRid(int processId, out uint integrityRid, out int win32Error)
+    {
+        integrityRid = 0;
+        win32Error = 0;
+        if (processId <= 0)
+        {
+            return false;
+        }
+
+        var hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)processId);
+        if (hProcess == IntPtr.Zero)
+        {
+            win32Error = Marshal.GetLastWin32Error();
+            return false;
+        }
+
+        try
+        {
+            if (!OpenProcessToken(hProcess, TOKEN_QUERY, out var hToken))
+            {
+                win32Error = Marshal.GetLastWin32Error();
+                return false;
+            }
+
+            try
+            {
+                GetTokenInformation(hToken, TokenIntegrityLevel, IntPtr.Zero, 0, out var requiredLength);
+                if (requiredLength <= 0)
+                {
+                    win32Error = Marshal.GetLastWin32Error();
+                    return false;
+                }
+
+                var buffer = Marshal.AllocHGlobal(requiredLength);
+                try
+                {
+                    if (!GetTokenInformation(hToken, TokenIntegrityLevel, buffer, requiredLength, out _))
+                    {
+                        win32Error = Marshal.GetLastWin32Error();
+                        return false;
+                    }
+
+                    var label = Marshal.PtrToStructure<TOKEN_MANDATORY_LABEL>(buffer);
+                    var subAuthorityCountPtr = GetSidSubAuthorityCount(label.Sid);
+                    if (subAuthorityCountPtr == IntPtr.Zero)
+                    {
+                        return false;
+                    }
+
+                    var subAuthorityCount = Marshal.ReadByte(subAuthorityCountPtr);
+                    if (subAuthorityCount == 0)
+                    {
+                        return false;
+                    }
+
+                    var ridPtr = GetSidSubAuthority(label.Sid, (uint)(subAuthorityCount - 1));
+                    if (ridPtr == IntPtr.Zero)
+                    {
+                        return false;
+                    }
+
+                    integrityRid = unchecked((uint)Marshal.ReadInt32(ridPtr));
+                    return true;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            }
+            finally
+            {
+                CloseHandle(hToken);
+            }
+        }
+        finally
+        {
+            CloseHandle(hProcess);
+        }
+    }
+
+    internal static bool CanManipulateProcessWindow(
+        int targetProcessId,
+        out uint selfRid,
+        out uint targetRid,
+        out int win32Error,
+        out string diagnosticDetail)
+    {
+        selfRid = GetSelfIntegrityRid();
+        targetRid = 0;
+        win32Error = 0;
+        diagnosticDetail = string.Empty;
+
+        if (targetProcessId <= 0)
+        {
+            diagnosticDetail = "Target process ID unavailable";
+            return false;
+        }
+
+        if (!TryGetProcessIntegrityRid(targetProcessId, out targetRid, out win32Error))
+        {
+            if (win32Error == ERROR_ACCESS_DENIED)
+            {
+                diagnosticDetail = "Target process token access denied (elevated or protected process; GetLastError=5)";
+                return false;
+            }
+
+            return true;
+        }
+
+        if (selfRid != 0 && targetRid > selfRid)
+        {
+            diagnosticDetail =
+                $"Target integrity level 0x{targetRid:X} exceeds Nook integrity level 0x{selfRid:X} (UIPI blocks cross-elevation SetWindowPos)";
+            return false;
+        }
+
+        return true;
     }
 
     internal static int GetProcessId(IntPtr hwnd)
@@ -491,7 +887,10 @@ internal static class NativeMethods
 
     internal static void ThrowLastWin32Error(string operation)
     {
-        throw new Win32InteropException($"{operation} failed: {new Win32Exception(Marshal.GetLastWin32Error()).Message}");
+        var errorCode = Marshal.GetLastWin32Error();
+        throw new Win32InteropException(
+            $"{operation} failed (error {errorCode}): {new Win32Exception(errorCode).Message}",
+            errorCode);
     }
 
     internal static void ThrowForHResult(string operation, int hresult)
@@ -501,7 +900,7 @@ internal static class NativeMethods
             return;
         }
 
-        throw new Win32InteropException($"{operation} failed: 0x{hresult:X8}");
+        throw new Win32InteropException($"{operation} failed: 0x{hresult:X8}", hresult);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -624,6 +1023,9 @@ internal static class NativeMethods
 
         var backdropType = 1;
         DwmSetWindowAttribute(hwnd, 38, ref backdropType, sizeof(int));
+
+        var margins = new MARGINS(-1);
+        DwmExtendFrameIntoClientArea(hwnd, ref margins);
     }
 
     internal static void ForceSetForegroundWindow(IntPtr hwnd)

@@ -117,7 +117,6 @@ internal sealed class MediaSessionService : IDisposable
             _manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
             _manager.SessionsChanged += Manager_SessionsChanged;
             _manager.CurrentSessionChanged += Manager_CurrentSessionChanged;
-            _timelineTimer.Start();
             await RefreshSessionsAsync();
         }
         catch (Exception ex) when (IsRecoverableMediaException(ex))
@@ -275,6 +274,16 @@ internal sealed class MediaSessionService : IDisposable
                 UnsubscribeSession(stale.Value);
                 _sessions.Remove(stale.Key);
                 _timelineEstimator.Remove(stale.Key);
+            }
+
+            var anyPlaying = snapshots.Any(static snapshot => snapshot.IsPlaying);
+            if (anyPlaying && !_timelineTimer.IsEnabled && !_isDisposed)
+            {
+                _timelineTimer.Start();
+            }
+            else if (!anyPlaying && _timelineTimer.IsEnabled)
+            {
+                _timelineTimer.Stop();
             }
 
             SessionsChanged?.Invoke(this, snapshots);

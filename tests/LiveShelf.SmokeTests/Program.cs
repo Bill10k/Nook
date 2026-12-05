@@ -744,6 +744,27 @@ using (var oversizedService = new AgentEventService())
 Console.WriteLine("\n=== Badge State Tests ===");
 TestBadgeStates();
 
+// Run hover preview state machine & layout tests
+Console.WriteLine("\n=== Hover Preview State Machine & Layout Tests ===");
+TestHoverPreviewStateMachineAndLayout();
+
+// Run multi-monitor parking geometry tests
+Console.WriteLine("\n=== Multi-Monitor Parking Geometry Tests ===");
+TestMultiMonitorParkingGeometry();
+
+// Run application icon identity & cache tests
+Console.WriteLine("\n=== Application Icon Identity & Cache Tests ===");
+TestIconExtractionAndCaching();
+
+// Run shelving safety & UIPI integrity tests
+Console.WriteLine("\n=== Shelving Safety, Integrity & Rollback Tests ===");
+TestShelvingSafetyAndIntegrity();
+
+// Run temporary window Peek state tests
+Console.WriteLine("\n=== Window Peek State Tests ===");
+TestWindowPeekRules();
+TestSameDpiParkingRect();
+
 if (failures.Count > 0)
 {
     foreach (var failure in failures)
@@ -883,6 +904,77 @@ ShelvedWindow CreateTestBadgeCard(string title)
     return card;
 }
 
+void TestWindowPeekRules()
+{
+    PeekPhase Step(PeekPhase phase, PeekEvent e, out bool reveal, out bool park) =>
+        WindowPeekRules.Next(phase, e, out reveal, out park);
+
+    // Enter reveals once; re-entering must never reveal a second time.
+    var p = Step(PeekPhase.Shelved, PeekEvent.PointerEnter, out var reveal, out var park);
+    AssertTrue("peek: enter on shelved reveals", p == PeekPhase.PeekVisible && reveal && !park);
+    p = Step(p, PeekEvent.PointerEnter, out reveal, out park);
+    AssertTrue("peek: second enter does not reveal twice", p == PeekPhase.PeekVisible && !reveal && !park);
+
+    // Leave schedules dismissal; timer elapse parks.
+    p = Step(p, PeekEvent.PointerLeave, out reveal, out park);
+    AssertTrue("peek: leave schedules dismissal without parking", p == PeekPhase.PeekDismissPending && !park);
+    p = Step(p, PeekEvent.PointerLeave, out reveal, out park);
+    AssertTrue("peek: repeated leave stays pending", p == PeekPhase.PeekDismissPending && !park);
+    p = Step(p, PeekEvent.DismissElapsed, out reveal, out park);
+    AssertTrue("peek: elapsed dismissal parks", p == PeekPhase.Shelved && park);
+
+    // Returning before the delay cancels the hide without a second reveal.
+    p = Step(PeekPhase.Shelved, PeekEvent.PointerEnter, out _, out _);
+    p = Step(p, PeekEvent.PointerLeave, out _, out _);
+    p = Step(p, PeekEvent.PointerEnter, out reveal, out park);
+    AssertTrue("peek: re-enter cancels pending hide", p == PeekPhase.PeekVisible && !reveal && !park);
+
+    // A stale timer tick while visible must not park the window.
+    p = Step(PeekPhase.PeekVisible, PeekEvent.DismissElapsed, out reveal, out park);
+    AssertTrue("peek: stale elapsed does not park a visible peek", p == PeekPhase.PeekVisible && !park);
+
+    // Force end (preview closed / other card) parks only when something is revealed.
+    p = Step(PeekPhase.PeekVisible, PeekEvent.ForceEnd, out reveal, out park);
+    AssertTrue("peek: force end parks revealed window", p == PeekPhase.Shelved && park);
+    p = Step(PeekPhase.Shelved, PeekEvent.ForceEnd, out reveal, out park);
+    AssertTrue("peek: force end on shelved is a no-op", p == PeekPhase.Shelved && !park && !reveal);
+    p = Step(PeekPhase.Shelved, PeekEvent.PointerLeave, out reveal, out park);
+    AssertTrue("peek: leave on shelved is a no-op", p == PeekPhase.Shelved && !park && !reveal);
+}
+
+void TestSameDpiParkingRect()
+{
+    // Mirrors the real rig: primary 1920x1080 (125% DPI) and a second 96 DPI monitor to its right.
+    var primary = new DisplayMonitor(new IntPtr(1), @"\\.\DISPLAY1", new NativeMethods.RECT(0, 0, 1920, 1080), new NativeMethods.RECT(0, 0, 1920, 1080), true, 120, 120, "p");
+    var second = new DisplayMonitor(new IntPtr(2), @"\\.\DISPLAY2", new NativeMethods.RECT(2400, 0, 4100, 960), new NativeMethods.RECT(2400, 0, 4100, 960), false, 96, 96, "s");
+    var monitors = new[] { primary, second };
+    var vscreen = new NativeMethods.RECT(0, 0, 4100, 1080);
+    var window = new NativeMethods.RECT(-9, -9, 1929, 1089);
+
+    var onPrimary = MonitorGeometry.GetSameDpiParkingRect(window, primary.Bounds, vscreen, monitors);
+    AssertTrue("same-dpi park: primary window gets a rect", onPrimary.HasValue);
+    if (onPrimary is { } p1)
+    {
+        AssertTrue("same-dpi park: primary window parks left of the desktop (not beside the 96 DPI monitor)", p1.Right <= 0);
+        AssertTrue("same-dpi park: no monitor overlap", !MonitorGeometry.HasVisibleMonitorOverlap(p1, monitors));
+        AssertEqual("same-dpi park: size preserved", window.Width, p1.Width);
+    }
+
+    var onSecond = MonitorGeometry.GetSameDpiParkingRect(new NativeMethods.RECT(2400, 0, 4100, 960), second.Bounds, vscreen, monitors);
+    AssertTrue("same-dpi park: second-monitor window gets a rect", onSecond.HasValue);
+    if (onSecond is { } p2)
+    {
+        AssertTrue("same-dpi park: second-monitor window parks above or right of the desktop, never beside the 125% monitor", p2.Bottom <= 0 || p2.Left >= 4100);
+        AssertTrue("same-dpi park: second-monitor rect has no overlap", !MonitorGeometry.HasVisibleMonitorOverlap(p2, monitors));
+    }
+
+    var single = MonitorGeometry.GetSameDpiParkingRect(window, primary.Bounds, new NativeMethods.RECT(0, 0, 1920, 1080), new[] { primary });
+    AssertTrue("same-dpi park: single monitor always has a rect", single.HasValue && !MonitorGeometry.HasVisibleMonitorOverlap(single.Value, new[] { primary }));
+
+    var unknownHome = MonitorGeometry.GetSameDpiParkingRect(window, new NativeMethods.RECT(9000, 9000, 9100, 9100), vscreen, monitors);
+    AssertTrue("same-dpi park: unknown home monitor falls back (null)", !unknownHome.HasValue);
+}
+
 void AssertTrue(string name, bool condition)
 {
     if (!condition)
@@ -938,4 +1030,317 @@ ShelvedWindow CreateShelvedCard(
     card.PossibleCwd = possibleCwd;
     card.IsAgentLikeSession = true;
     return card;
+}
+
+void TestHoverPreviewStateMachineAndLayout()
+{
+    var showRunning = false;
+    var hideRunning = false;
+    var showStarts = 0;
+    var hideStarts = 0;
+    var sm = new HoverPreviewStateMachine(
+        startShowTimer: () => { showRunning = true; showStarts++; },
+        stopShowTimer: () => showRunning = false,
+        startHideTimer: () => { hideRunning = true; hideStarts++; },
+        stopHideTimer: () => hideRunning = false);
+
+    var appA = CreateShelvedCard("Doc A - Code", "Code.exe", string.Empty, 101, string.Empty);
+    var appB = CreateShelvedCard("Browser B", "msedge", string.Empty, 102, string.Empty);
+    var appC = CreateShelvedCard("notepad", "notepad", string.Empty, 103, string.Empty);
+
+    // Metadata deduplication & title display
+    AssertEqual("PreviewAppName trims .exe", "Code", appA.PreviewAppName);
+    AssertEqual("PreviewWindowTitle shows distinct title", "Doc A - Code", appA.PreviewWindowTitle);
+    AssertEqual("Same title/app hides duplicate title line", System.Windows.Visibility.Collapsed, appC.PreviewWindowTitleVisibility);
+
+    // 1. Enter starts delay (State B: HoverPending)
+    AssertEqual("Initial state is Idle", HoverPreviewState.Idle, sm.State);
+    sm.OnIconEnter(appA);
+    AssertEqual("Icon enter moves to HoverPending", HoverPreviewState.HoverPending, sm.State);
+    AssertTrue("Show timer starts on enter", showRunning && showStarts == 1);
+    AssertTrue("Active preview stays null before 1s", sm.ActiveItem is null);
+
+    // 2. Leave before 1s cancels immediately (State B -> Idle)
+    sm.OnIconLeave(appA, pointerInActivePreview: false);
+    AssertEqual("Early leave returns to Idle", HoverPreviewState.Idle, sm.State);
+    AssertTrue("Show timer stops on early leave", !showRunning && sm.PendingItem is null);
+    AssertTrue("Show tick after early leave does not open preview", sm.OnShowTimerTick(_ => true) is null);
+
+    // 3. Rapid hover A -> B -> C before 1s activates only C
+    sm.OnIconEnter(appA);
+    sm.OnIconEnter(appB);
+    sm.OnIconEnter(appC);
+    var activated = sm.OnShowTimerTick(_ => true);
+    AssertTrue("Rapid switch activates latest item C", ReferenceEquals(activated, appC));
+    AssertEqual("State becomes PreviewVisible", HoverPreviewState.PreviewVisible, sm.State);
+
+    // 4. Moving from icon into preview keeps it visible
+    sm.OnIconLeave(appC, pointerInActivePreview: false);
+    AssertEqual("Leaving icon enters DismissalPending", HoverPreviewState.DismissalPending, sm.State);
+    AssertTrue("Hide timer starts on icon leave", hideRunning && hideStarts == 1);
+    sm.OnPreviewEnter();
+    AssertEqual("Entering preview cancels dismissal", HoverPreviewState.PreviewVisible, sm.State);
+    AssertTrue("Hide timer stops on preview enter", !hideRunning);
+
+    // 5. Leaving preview starts dismissal delay; expiring dismisses to Idle
+    sm.OnPreviewLeave(pointerStillInsideIconOrPreview: false);
+    AssertEqual("Leaving preview enters DismissalPending", HoverPreviewState.DismissalPending, sm.State);
+    AssertTrue("Hide timer fires and requests dismiss", sm.OnHideTimerTick(_ => false));
+    var dismissed = sm.CompleteDismiss();
+    AssertTrue("Dismissed item matches C", ReferenceEquals(dismissed, appC));
+    AssertEqual("State returns to Idle after dismiss", HoverPreviewState.Idle, sm.State);
+
+    // 6. Moving from active A to B: dismissing A must NOT cancel pending B
+    sm.OnIconEnter(appA);
+    sm.OnShowTimerTick(_ => true);
+    sm.OnIconLeave(appA, pointerInActivePreview: false);
+    sm.OnIconEnter(appB);
+    AssertTrue("Show timer stays running for B while A dismisses", showRunning && ReferenceEquals(sm.PendingItem, appB));
+    AssertTrue("Hide timer expires for A", sm.OnHideTimerTick(_ => false));
+    sm.CompleteDismiss();
+    AssertEqual("Completing A dismiss preserves HoverPending for B", HoverPreviewState.HoverPending, sm.State);
+    AssertTrue("Pending item remains B after A dismissed", showRunning && ReferenceEquals(sm.PendingItem, appB));
+    var activatedB = sm.OnShowTimerTick(_ => true);
+    AssertTrue("B activates after delay completes", ReferenceEquals(activatedB, appB));
+
+    // 6b. Removing an active item returns active item and falls back to pending or Idle
+    sm.OnIconEnter(appC);
+    var removedActive = sm.OnItemRemoved(appB);
+    AssertTrue("Removing active item returns B", ReferenceEquals(removedActive, appB));
+    AssertEqual("After active removal with pending C, state becomes HoverPending", HoverPreviewState.HoverPending, sm.State);
+    var removedPending = sm.OnItemRemoved(appC);
+    AssertTrue("Removing pending item returns null active", removedPending is null);
+    AssertEqual("After removing pending item, state becomes Idle", HoverPreviewState.Idle, sm.State);
+    sm.ResetAll();
+
+    // 7. Multi-monitor, DPI scaling, horizontal/vertical positioning & clamping
+    var hiDpiMon = new DisplayMonitor(
+        new IntPtr(3),
+        @"\\.\DISPLAY_HIDPI",
+        new NativeMethods.RECT(-1920, 0, 0, 1200),
+        new NativeMethods.RECT(-1920, 0, 0, 1140),
+        false,
+        144,
+        144,
+        "hi-dpi"); // 150% DPI (-1280..0 x 0..760 DIP)
+    var workLeftDip = -1920 * 96.0 / 144.0;
+    var workRightDip = 0.0;
+    var workTopDip = 0.0;
+    var workBottomDip = 1140 * 96.0 / 144.0;
+
+    // Top-edge horizontal dock -> preview flips below dock and stays within work area
+    var topDock = new System.Windows.Rect(-700, 4, 180, 64);
+    var rBottomFlip = HoverPreviewLayout.ComputePreviewRectDip(
+        topDock,
+        new System.Windows.Point(-610, 36),
+        270,
+        190,
+        DockOrientation.Horizontal,
+        hiDpiMon);
+    AssertTrue(
+        "Top-edge horizontal dock flips preview below dock without overlap",
+        rBottomFlip.Top >= topDock.Bottom &&
+        rBottomFlip.Left >= workLeftDip &&
+        rBottomFlip.Right <= workRightDip &&
+        rBottomFlip.Bottom <= workBottomDip);
+
+    // Bottom-edge horizontal dock -> preview places above dock
+    var botDock = new System.Windows.Rect(-100, workBottomDip - 80, 180, 64);
+    var rAbove = HoverPreviewLayout.ComputePreviewRectDip(
+        botDock,
+        new System.Windows.Point(-20, botDock.Top + 32),
+        270,
+        190,
+        DockOrientation.Horizontal,
+        hiDpiMon);
+    AssertTrue(
+        "Bottom-edge dock places preview above dock and clamps inside right edge",
+        rAbove.Bottom <= botDock.Top &&
+        rAbove.Left >= workLeftDip &&
+        rAbove.Right <= workRightDip &&
+        rAbove.Top >= workTopDip);
+
+    // Right-edge vertical dock -> preview places left of dock inside monitor work area
+    var rightVertDock = new System.Windows.Rect(workRightDip - 72, 200, 64, 240);
+    var rVertLeft = HoverPreviewLayout.ComputePreviewRectDip(
+        rightVertDock,
+        new System.Windows.Point(rightVertDock.Left + 32, 280),
+        270,
+        190,
+        DockOrientation.Vertical,
+        hiDpiMon);
+    AssertTrue(
+        "Right-edge vertical dock places preview left of dock inside work area",
+        rVertLeft.Right <= rightVertDock.Left &&
+        rVertLeft.Left >= workLeftDip &&
+        rVertLeft.Top >= workTopDip &&
+        rVertLeft.Bottom <= workBottomDip);
+
+    // Adaptive aspect ratio preserves portrait vs landscape proportions
+    var landscapeItem = new ShelvedWindow(
+        IntPtr.Zero, IntPtr.Zero, NativeMethods.WINDOWPLACEMENT.Create(), "Wide", "wide", 201,
+        new NativeMethods.RECT(0, 0, 1600, 900), SourceWindowPolicy.Normal);
+    var portraitItem = new ShelvedWindow(
+        IntPtr.Zero, IntPtr.Zero, NativeMethods.WINDOWPLACEMENT.Create(), "Tall", "tall", 202,
+        new NativeMethods.RECT(0, 0, 600, 900), SourceWindowPolicy.Normal);
+    var (lW, lH) = HoverPreviewLayout.ComputeAdaptiveCardSizeDip(landscapeItem, hiDpiMon);
+    var (pW, pH) = HoverPreviewLayout.ComputeAdaptiveCardSizeDip(portraitItem, hiDpiMon);
+    AssertTrue("Landscape preview is wider than portrait preview", lW > pW && pH > lH);
+
+    Console.WriteLine("Hover preview state machine and layout tests passed.");
+}
+
+void TestMultiMonitorParkingGeometry()
+{
+    var m1 = new DisplayMonitor(
+        new IntPtr(1), @"\\.\DISPLAY1",
+        new NativeMethods.RECT(0, 0, 1920, 1080),
+        new NativeMethods.RECT(0, 0, 1920, 1040),
+        true, 120, 120, "d1");
+
+    // 1. Single monitor
+    var singleParked = MonitorGeometry.GetOffscreenParkingRect(
+        new NativeMethods.RECT(100, 100, 1100, 800),
+        m1.WorkArea,
+        m1.Bounds,
+        [m1]);
+    AssertEqual("Single monitor park overlaps 0", 0L, MonitorGeometry.GetIntersectionArea(singleParked, m1.Bounds));
+    AssertTrue("Single monitor park is outside right boundary", singleParked.Left >= 1920 + 96);
+
+    // 2. External monitor directly to the right (different resolution & DPI)
+    var extRight = new DisplayMonitor(
+        new IntPtr(2), @"\\.\DISPLAY2",
+        new NativeMethods.RECT(1920, 0, 4480, 1440),
+        new NativeMethods.RECT(1920, 0, 4480, 1390),
+        false, 144, 144, "d2-right");
+    var rightVScreen = new NativeMethods.RECT(0, 0, 4480, 1440);
+    var rightParked = MonitorGeometry.GetOffscreenParkingRect(
+        new NativeMethods.RECT(120, 120, 1120, 820),
+        m1.WorkArea,
+        rightVScreen,
+        [m1, extRight]);
+    AssertEqual("Two monitors right: zero overlap with DISPLAY1", 0L, MonitorGeometry.GetIntersectionArea(rightParked, m1.Bounds));
+    AssertEqual("Two monitors right: zero overlap with external DISPLAY2", 0L, MonitorGeometry.GetIntersectionArea(rightParked, extRight.Bounds));
+    AssertEqual("Two monitors right: zero overlap with virtual desktop", 0L, MonitorGeometry.GetIntersectionArea(rightParked, rightVScreen));
+    AssertTrue("Two monitors right: parked right of complete virtual desktop", rightParked.Left >= 4480 + 96);
+
+    // 3. Staggered monitors with gap (reproducing 0..1920 + 2400..4100 layout)
+    var extGap = new DisplayMonitor(
+        new IntPtr(3), @"\\.\DISPLAY2",
+        new NativeMethods.RECT(2400, 0, 4100, 960),
+        new NativeMethods.RECT(2400, 0, 4100, 910),
+        false, 120, 120, "d2-gap");
+    var gapVScreen = new NativeMethods.RECT(0, 0, 4100, 1080);
+    var gapParked = MonitorGeometry.GetOffscreenParkingRect(
+        new NativeMethods.RECT(150, 150, 1150, 850),
+        m1.WorkArea,
+        gapVScreen,
+        [m1, extGap]);
+    AssertEqual("Gap layout: zero overlap with DISPLAY1", 0L, MonitorGeometry.GetIntersectionArea(gapParked, m1.Bounds));
+    AssertEqual("Gap layout: zero overlap with DISPLAY2", 0L, MonitorGeometry.GetIntersectionArea(gapParked, extGap.Bounds));
+
+    // 4. External monitor to the left + top (negative coordinates & mixed DPI)
+    var extLeftTop = new DisplayMonitor(
+        new IntPtr(4), @"\\.\DISPLAY3",
+        new NativeMethods.RECT(-2560, -1440, 0, 0),
+        new NativeMethods.RECT(-2560, -1400, 0, 0),
+        false, 144, 144, "d3-lefttop");
+    var negVScreen = new NativeMethods.RECT(-2560, -1440, 1920, 1080);
+    var leftSourceParked = MonitorGeometry.GetOffscreenParkingRect(
+        new NativeMethods.RECT(-2400, -1300, -1400, -500),
+        extLeftTop.WorkArea,
+        negVScreen,
+        [extLeftTop, m1]);
+    AssertEqual("Negative layout: zero overlap with external monitor", 0L, MonitorGeometry.GetIntersectionArea(leftSourceParked, extLeftTop.Bounds));
+    AssertEqual("Negative layout: zero overlap with primary DISPLAY1", 0L, MonitorGeometry.GetIntersectionArea(leftSourceParked, m1.Bounds));
+    AssertEqual("Negative layout: zero overlap with negative virtual desktop", 0L, MonitorGeometry.GetIntersectionArea(leftSourceParked, negVScreen));
+
+    // 5. Fallback when GetVirtualScreenRect reports empty dimensions
+    var fallbackParked = MonitorGeometry.GetOffscreenParkingRect(
+        new NativeMethods.RECT(50, 50, 850, 650),
+        m1.WorkArea,
+        new NativeMethods.RECT(0, 0, 0, 0),
+        [m1, extRight]);
+    AssertEqual("Empty virtualScreen fallback: zero overlap with DISPLAY2", 0L, MonitorGeometry.GetIntersectionArea(fallbackParked, extRight.Bounds));
+
+    Console.WriteLine("Multi-monitor parking geometry tests passed.");
+}
+
+void TestIconExtractionAndCaching()
+{
+    AppIconExtractor.ClearCache();
+
+    // Missing / invalid paths return null cleanly without caching errors
+    AssertTrue("Blank exe path returns null", AppIconExtractor.Extract(string.Empty) is null);
+    AssertTrue("Missing exe path returns null", AppIconExtractor.Extract(@"C:\NonExistent\NoSuchApp12345.exe") is null);
+
+    // Real system executable extracts frozen high-res icon and caches by file metadata + pixel size
+    var notepadExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "notepad.exe");
+    var icon1 = AppIconExtractor.Extract(notepadExe, 64) as System.Windows.Media.Imaging.BitmapSource;
+    AssertTrue("Notepad exe icon extracted", icon1 is not null);
+    AssertTrue("Extracted icon is frozen for cross-thread WPF binding", icon1?.IsFrozen == true);
+    AssertTrue("Extracted icon resolution is >= 48px for 48x48 dock tiles", icon1 is not null && icon1.PixelWidth >= 48 && icon1.PixelHeight >= 48);
+
+    var countAfterFirst = AppIconExtractor.CacheCount;
+    var cachedHit = AppIconExtractor.TryGetCached(notepadExe, string.Empty, 64);
+    AssertTrue("Subsequent lookup hits icon cache cleanly", ReferenceEquals(icon1, cachedHit));
+    AssertEqual("Cache count stays constant on repeat lookup", countAfterFirst, AppIconExtractor.CacheCount);
+
+    // ShelvedWindow property notifications & cached resolution
+    var sw = new ShelvedWindow(
+        IntPtr.Zero, IntPtr.Zero, NativeMethods.WINDOWPLACEMENT.Create(), "Untitled - Notepad", "notepad", 4242,
+        new NativeMethods.RECT(0, 0, 800, 600), SourceWindowPolicy.Normal);
+    sw.ExePath = notepadExe;
+    sw.IconPixelSize = 64;
+    AssertTrue("ShelvedWindow resolves cached exe icon without blocking", ReferenceEquals(icon1, sw.AppIcon));
+
+    var changedProps = new List<string>();
+    sw.PropertyChanged += (_, args) =>
+    {
+        if (!string.IsNullOrEmpty(args.PropertyName))
+        {
+            changedProps.Add(args.PropertyName);
+        }
+    };
+    sw.SetExtractedIcon(null);
+    AssertTrue("SetExtractedIcon raises PropertyChanged(AppIcon)", changedProps.Contains(nameof(ShelvedWindow.AppIcon)));
+
+    AppIconExtractor.ClearCache();
+    AssertEqual("ClearCache resets icon cache", 0, AppIconExtractor.CacheCount);
+    Console.WriteLine("Application icon identity and cache tests passed.");
+}
+
+void TestShelvingSafetyAndIntegrity()
+{
+    var selfRid = NativeMethods.GetSelfIntegrityRid();
+    AssertTrue("Current process integrity RID is resolved (> 0)", selfRid > 0);
+    AssertTrue(
+        "Current process can manipulate same-integrity window",
+        NativeMethods.CanManipulateProcessWindow(Environment.ProcessId, out var resolvedSelf, out var targetRid, out _, out _));
+    AssertEqual("Self RID matches target RID for current process", resolvedSelf, targetRid);
+
+    AssertTrue(
+        "Invalid PID fails manipulation check cleanly",
+        !NativeMethods.CanManipulateProcessWindow(0, out _, out _, out _, out var invalidReason) &&
+        !string.IsNullOrWhiteSpace(invalidReason));
+
+    var ex = new Win32InteropException("SetWindowPos failed", NativeMethods.ERROR_ACCESS_DENIED);
+    AssertEqual("Win32InteropException captures native error code", NativeMethods.ERROR_ACCESS_DENIED, ex.NativeErrorCode);
+
+    var m1 = new DisplayMonitor(
+        new IntPtr(1), @"\\.\DISPLAY1",
+        new NativeMethods.RECT(0, 0, 1920, 1080),
+        new NativeMethods.RECT(0, 0, 1920, 1040),
+        true, 120, 120, "d1");
+    AssertTrue(
+        "Onscreen window reports visible monitor overlap",
+        MonitorGeometry.HasVisibleMonitorOverlap(new NativeMethods.RECT(100, 100, 800, 700), [m1]));
+    AssertTrue(
+        "Window displaced back onto edge of monitor reports visible monitor overlap",
+        MonitorGeometry.HasVisibleMonitorOverlap(new NativeMethods.RECT(1800, 100, 2600, 700), [m1]));
+    AssertTrue(
+        "Properly parked offscreen window reports zero monitor overlap",
+        !MonitorGeometry.HasVisibleMonitorOverlap(new NativeMethods.RECT(2016, 100, 2816, 700), [m1]));
+
+    Console.WriteLine("Shelving safety, integrity, and overlap verification tests passed.");
 }

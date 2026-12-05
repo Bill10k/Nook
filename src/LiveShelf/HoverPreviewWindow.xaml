@@ -1,0 +1,261 @@
+<Window x:Class="LiveShelf.HoverPreviewWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Nook Preview"
+        Width="264"
+        Height="210"
+        WindowStyle="None"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        Topmost="True"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        Background="Transparent"
+        Foreground="#EEF2F7">
+    <Window.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="GlassStyles.xaml"/>
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </Window.Resources>
+
+    <Grid x:Name="PreviewRoot"
+          Background="Transparent">
+        <Border x:Name="HoverPreviewCard"
+                CornerRadius="12"
+                Padding="10"
+                BorderThickness="1"
+                Cursor="Hand"
+                Tag="{Binding}"
+                MouseEnter="HoverPreviewCard_MouseEnter"
+                MouseLeave="HoverPreviewCard_MouseLeave"
+                MouseLeftButtonDown="HoverPreviewCard_MouseLeftButtonDown"
+                MouseLeftButtonUp="HoverPreviewCard_MouseLeftButtonUp"
+                ContextMenuOpening="PreviewContextMenu_Opening"
+                ContextMenuClosing="PreviewContextMenu_Closing">
+            <Border.Background>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                    <GradientStop Color="#F5161B24" Offset="0"/>
+                    <GradientStop Color="#F20E1219" Offset="1"/>
+                </LinearGradientBrush>
+            </Border.Background>
+            <Border.BorderBrush>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                    <GradientStop Color="#6610B981" Offset="0"/>
+                    <GradientStop Color="#38FFFFFF" Offset="0.45"/>
+                    <GradientStop Color="#26FFFFFF" Offset="1"/>
+                </LinearGradientBrush>
+            </Border.BorderBrush>
+            <Border.ContextMenu>
+                <ContextMenu Style="{StaticResource GlassContextMenuStyle}">
+                    <MenuItem Header="Restore"
+                              Style="{StaticResource GlassMenuItemStyle}"
+                              Click="RestoreMenuItem_Click">
+                        <MenuItem.Icon>
+                            <Ellipse Width="7" Height="7" Fill="#34D399"/>
+                        </MenuItem.Icon>
+                    </MenuItem>
+                    <MenuItem Header="Close Source"
+                              Style="{StaticResource GlassMenuItemStyle}"
+                              Click="CloseSourceMenuItem_Click">
+                        <MenuItem.Icon>
+                            <Ellipse Width="7" Height="7" Fill="#FFC457"/>
+                        </MenuItem.Icon>
+                    </MenuItem>
+                    <Separator Style="{StaticResource GlassSeparatorStyle}"/>
+                    <MenuItem Header="Remove from Dock"
+                              Style="{StaticResource GlassMenuItemStyle}"
+                              Click="RemoveCardMenuItem_Click">
+                        <MenuItem.Icon>
+                            <Ellipse Width="7" Height="7" Fill="#EE6975"/>
+                        </MenuItem.Icon>
+                    </MenuItem>
+                </ContextMenu>
+            </Border.ContextMenu>
+
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <Border Grid.Column="0"
+                            Width="26"
+                            Height="26"
+                            CornerRadius="7"
+                            Background="#18FFFFFF"
+                            BorderBrush="#3610B981"
+                            BorderThickness="1"
+                            Margin="0,0,9,0"
+                            VerticalAlignment="Center">
+                        <Grid>
+                            <TextBlock Text="{Binding PreviewAppInitial}"
+                                       FontSize="11"
+                                       FontWeight="Bold"
+                                       Foreground="#34D399"
+                                       HorizontalAlignment="Center"
+                                       VerticalAlignment="Center">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding AppIcon}" Value="{x:Null}">
+                                                <Setter Property="Visibility" Value="Visible"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                            <Image Source="{Binding AppIcon}"
+                                   Width="16"
+                                   Height="16"
+                                   HorizontalAlignment="Center"
+                                   VerticalAlignment="Center"
+                                   RenderOptions.BitmapScalingMode="HighQuality"/>
+                        </Grid>
+                    </Border>
+
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding PreviewAppName}"
+                                   FontSize="12"
+                                   FontWeight="SemiBold"
+                                   Foreground="#F3F7FB"
+                                   TextTrimming="CharacterEllipsis"/>
+                        <TextBlock Text="{Binding PreviewWindowTitle}"
+                                   FontSize="10.5"
+                                   Foreground="#9BA8B8"
+                                   Margin="0,1,0,0"
+                                   TextTrimming="CharacterEllipsis"
+                                   Visibility="{Binding PreviewWindowTitleVisibility}"/>
+                        <TextBlock Text="{Binding StatusText}"
+                                   FontSize="10"
+                                   Foreground="#34D399"
+                                   Margin="0,1,0,0"
+                                   TextTrimming="CharacterEllipsis"
+                                   Visibility="{Binding HeaderStatusTextVisibility}"/>
+                    </StackPanel>
+
+                    <Border Grid.Column="2"
+                            Background="{Binding BadgeBrush}"
+                            CornerRadius="5"
+                            Padding="5,1"
+                            Margin="8,0,0,0"
+                            VerticalAlignment="Center"
+                            Visibility="{Binding BadgeVisibility}">
+                        <TextBlock Text="{Binding BadgeText}"
+                                   Foreground="#0C1014"
+                                   FontSize="9"
+                                   FontWeight="Bold"
+                                   TextTrimming="CharacterEllipsis"
+                                   MaxWidth="96"/>
+                    </Border>
+                </Grid>
+
+                <Grid Grid.Row="1">
+                    <Grid x:Name="HoverPreviewHost"
+                          Height="136"
+                          ClipToBounds="True"
+                          Visibility="{Binding PreviewVisibility}">
+                        <Border x:Name="HoverPreviewSurface"
+                                HorizontalAlignment="Stretch"
+                                VerticalAlignment="Stretch"
+                                MinWidth="1"
+                                MinHeight="1"
+                                Background="#0B0F16"
+                                BorderBrush="#3210B981"
+                                BorderThickness="1"
+                                CornerRadius="8"
+                                ClipToBounds="True"
+                                SizeChanged="HoverPreviewSurface_SizeChanged"/>
+                    </Grid>
+
+                    <Border Background="#18FFFFFF"
+                            CornerRadius="6"
+                            Padding="10"
+                            Visibility="{Binding MediaInfoVisibility}">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0"
+                                       Text="{Binding MediaSourceTitle}"
+                                       FontSize="12"
+                                       FontWeight="SemiBold"
+                                       TextTrimming="CharacterEllipsis"/>
+                            <TextBlock Grid.Row="1"
+                                       Text="{Binding StatusText}"
+                                       Foreground="#EEF2F7"
+                                       FontSize="10"
+                                       Margin="0,4,0,0"
+                                       TextTrimming="CharacterEllipsis"/>
+                            <TextBlock Grid.Row="2"
+                                       Text="{Binding DetailText}"
+                                       Foreground="{StaticResource TextMuted}"
+                                       FontSize="10"
+                                       Margin="0,3,0,0"
+                                       TextTrimming="CharacterEllipsis"/>
+                            <ProgressBar Grid.Row="3"
+                                         Margin="0,8,0,0"
+                                         Minimum="0"
+                                         Maximum="100"
+                                         Value="{Binding MediaProgressPercent, Mode=OneWay}"
+                                         Style="{StaticResource MediaProgressStyle}"
+                                         Visibility="{Binding MediaProgressVisibility}"/>
+                        </Grid>
+                    </Border>
+
+                    <Border Background="#CC0C0F14"
+                            CornerRadius="6"
+                            Padding="10"
+                            Visibility="{Binding StatusOnlyPreviewVisibility}">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0"
+                                       Text="{Binding Title}"
+                                       Foreground="#EEF2F7"
+                                       FontSize="11"
+                                       TextTrimming="CharacterEllipsis"/>
+                            <TextBlock Grid.Row="1"
+                                       Text="{Binding PreviewStatusReason}"
+                                       Foreground="{StaticResource TextMuted}"
+                                       FontSize="10"
+                                       Margin="0,4,0,0"
+                                       TextTrimming="CharacterEllipsis"/>
+                            <TextBlock Grid.Row="2"
+                                       Text="Click to restore window"
+                                       Foreground="{StaticResource EmeraldBright}"
+                                       FontSize="10"
+                                       Margin="0,8,0,0"/>
+                        </Grid>
+                    </Border>
+
+                    <Border Background="#990B0D11"
+                            CornerRadius="6"
+                            Visibility="{Binding ClosedOverlayVisibility}">
+                        <TextBlock Text="Window closed"
+                                   Foreground="{StaticResource TextMuted}"
+                                   FontSize="12"
+                                   HorizontalAlignment="Center"
+                                   VerticalAlignment="Center"/>
+                    </Border>
+                </Grid>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

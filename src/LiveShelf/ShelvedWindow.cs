@@ -38,9 +38,13 @@ public sealed class ShelvedWindow : INotifyPropertyChanged
     private string _suspectedAgent = string.Empty;
     private string _agentDisplayTitle = string.Empty;
     private string _exePath = string.Empty;
+    private string _appUserModelId = string.Empty;
+    private IntPtr _effectiveIconHwnd;
+    private int _iconPixelSize = AppIconExtractor.DefaultIconPixelSize;
     private string _originalMonitorKey = string.Empty;
     private string _currentShelfMonitorKey = string.Empty;
     private ImageSource? _appIcon;
+    private bool _hasAttemptedIconExtraction;
     private string _mediaPlayPauseText = "Play";
     private string _previewStatusReason = string.Empty;
     private double _mediaProgressPercent;
@@ -53,6 +57,7 @@ public sealed class ShelvedWindow : INotifyPropertyChanged
     private bool _hasMediaProgress;
     private bool _canToggleMediaPlayback;
     private bool _isPreviewStatusOnly;
+    private bool _isHoverFallbackUnavailable;
     private bool _isThumbnailVisible = true;
 
     internal ShelvedWindow(
@@ -100,6 +105,10 @@ public sealed class ShelvedWindow : INotifyPropertyChanged
     internal int LastDwmUpdateResult { get; set; }
 
     internal bool IsShelvingTransactionPending { get; set; }
+
+    internal PeekPhase PeekPhase { get; set; }
+
+    internal bool IsThumbnailPreviewOwned { get; set; }
 
     internal string OriginalMonitorKey
     {
@@ -174,6 +183,8 @@ public sealed class ShelvedWindow : INotifyPropertyChanged
             _linkedAgentKey = value;
             OnPropertyChanged(nameof(HasLinkedAgentSession));
             OnPropertyChanged(nameof(CardTitle));
+            OnPropertyChanged(nameof(PreviewWindowTitle));
+            OnPropertyChanged(nameof(PreviewWindowTitleVisibility));
         }
     }
 
@@ -230,6 +241,8 @@ public sealed class ShelvedWindow : INotifyPropertyChanged
 
             _agentDisplayTitle = value;
             OnPropertyChanged(nameof(CardTitle));
+            OnPropertyChanged(nameof(PreviewWindowTitle));
+            OnPropertyChanged(nameof(PreviewWindowTitleVisibility));
         }
     }
 
@@ -238,18 +251,77 @@ public sealed class ShelvedWindow : INotifyPropertyChanged
         get => _exePath;
         set
         {
+            if (string.Equals(_exePath, value, StringComparison.Ordinal))
+            {
+                return;
+            }
+
             _exePath = value;
             _appIcon = null;
+            _hasAttemptedIconExtraction = false;
             OnPropertyChanged(nameof(AppIcon));
         }
+    }
+
+    internal string AppUserModelId
+    {
+        get => _appUserModelId;
+        set
+        {
+            if (string.Equals(_appUserModelId, value, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _appUserModelId = value;
+            _appIcon = null;
+            _hasAttemptedIconExtraction = false;
+            OnPropertyChanged(nameof(AppIcon));
+        }
+    }
+
+    internal IntPtr EffectiveIconHwnd
+    {
+        get => _effectiveIconHwnd != IntPtr.Zero ? _effectiveIconHwnd : SourceHwnd;
+        set => _effectiveIconHwnd = value;
+    }
+
+    internal int IconPixelSize
+    {
+        get => _iconPixelSize;
+        set => _iconPixelSize = Math.Clamp(value, 32, 128);
+    }
+
+    internal void SetExtractedIcon(ImageSource? icon)
+    {
+        _hasAttemptedIconExtraction = true;
+        if (ReferenceEquals(_appIcon, icon))
+        {
+            return;
+        }
+
+        _appIcon = icon;
+        OnPropertyChanged(nameof(AppIcon));
     }
 
     public ImageSource? AppIcon
     {
         get
         {
-            _appIcon ??= AppIconExtractor.Extract(_exePath);
-            return _appIcon;
+            if (_appIcon is not null || _hasAttemptedIconExtraction)
+            {
+                return _appIcon;
+            }
+
+            var cached = AppIconExtractor.TryGetCached(_exePath, _appUserModelId, _iconPixelSize);
+            if (cached is not null)
+            {
+                _appIcon = cached;
+                _hasAttemptedIconExtraction = true;
+                return _appIcon;
+            }
+
+            return null;
         }
     }
 
@@ -295,6 +367,8 @@ public sealed class ShelvedWindow : INotifyPropertyChanged
             _title = value;
             OnPropertyChanged(nameof(Title));
             OnPropertyChanged(nameof(CardTitle));
+            OnPropertyChanged(nameof(PreviewWindowTitle));
+            OnPropertyChanged(nameof(PreviewWindowTitleVisibility));
         }
     }
 
@@ -303,6 +377,48 @@ public sealed class ShelvedWindow : INotifyPropertyChanged
         : HasLinkedAgentSession && !string.IsNullOrWhiteSpace(AgentDisplayTitle)
             ? AgentDisplayTitle
             : Title;
+
+    public string PreviewAppName
+    {
+        get
+        {
+            var name = ProcessName?.Trim() ?? string.Empty;
+            if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                name = name[..^4];
+            }
+
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                return string.IsNullOrWhiteSpace(CardTitle) ? "Application" : CardTitle.Trim();
+            }
+
+            return name;
+        }
+    }
+
+    public string PreviewAppInitial => PreviewAppName.Length > 0
+        ? char.ToUpperInvariant(PreviewAppName[0]).ToString()
+        : "A";
+
+    public string PreviewWindowTitle
+    {
+        get
+        {
+            var title = CardTitle?.Trim() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(title) ||
+                string.Equals(title, PreviewAppName, StringComparison.OrdinalIgnoreCase))
+            {
+                return string.Empty;
+            }
+
+            return title;
+        }
+    }
+
+    public Visibility PreviewWindowTitleVisibility => string.IsNullOrWhiteSpace(PreviewWindowTitle)
+        ? Visibility.Collapsed
+        : Visibility.Visible;
 
     public bool IsExpanded
     {
@@ -466,6 +582,8 @@ public sealed class ShelvedWindow : INotifyPropertyChanged
             _isMediaCard = value;
             OnPropertyChanged(nameof(IsMediaCard));
             OnPropertyChanged(nameof(CardTitle));
+            OnPropertyChanged(nameof(PreviewWindowTitle));
+            OnPropertyChanged(nameof(PreviewWindowTitleVisibility));
             OnPropertyChanged(nameof(BadgeVisibility));
             OnPropertyChanged(nameof(HeaderVisibility));
             OnPropertyChanged(nameof(PreviewVisibility));
@@ -490,6 +608,8 @@ public sealed class ShelvedWindow : INotifyPropertyChanged
             _mediaSourceTitle = value;
             OnPropertyChanged(nameof(MediaSourceTitle));
             OnPropertyChanged(nameof(CardTitle));
+            OnPropertyChanged(nameof(PreviewWindowTitle));
+            OnPropertyChanged(nameof(PreviewWindowTitleVisibility));
         }
     }
 
@@ -603,9 +723,23 @@ public sealed class ShelvedWindow : INotifyPropertyChanged
         }
     }
 
-    public Visibility StatusOnlyPreviewVisibility => IsPreviewStatusOnly
+    public Visibility StatusOnlyPreviewVisibility => !IsMediaCard && (IsPreviewStatusOnly || _isHoverFallbackUnavailable)
         ? Visibility.Visible
         : Visibility.Collapsed;
+
+    internal void SetHoverFallback(bool unavailable, string reason)
+    {
+        if (_isHoverFallbackUnavailable != unavailable)
+        {
+            _isHoverFallbackUnavailable = unavailable;
+            OnPropertyChanged(nameof(StatusOnlyPreviewVisibility));
+        }
+
+        if (unavailable && !string.IsNullOrWhiteSpace(reason))
+        {
+            PreviewStatusReason = reason;
+        }
+    }
 
     public string PreviewStatusReason
     {

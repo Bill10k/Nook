@@ -10,16 +10,23 @@ internal static class ShelvedWindowRegistry
     {
         WriteIndented = true
     };
+    private static List<ShelvedWindowEntry>? _cachedEntries;
+    private static int _pendingWriteVersion;
 
     public static void AddOrUpdate(ShelvedWindow item)
     {
+        List<ShelvedWindowEntry> snapshot;
+        int version;
         lock (SyncRoot)
         {
-            var entries = LoadEntries();
+            var entries = _cachedEntries ??= LoadEntries();
             entries.RemoveAll(entry => entry.Hwnd == item.SourceHwnd.ToInt64());
             entries.Add(ShelvedWindowEntry.From(item));
-            SaveEntries(entries);
+            snapshot = [.. entries];
+            version = ++_pendingWriteVersion;
         }
+
+        QueuePersistSnapshot(snapshot, version);
     }
 
     public static void Remove(ShelvedWindow item)
@@ -29,14 +36,21 @@ internal static class ShelvedWindowRegistry
 
     public static void Remove(IntPtr hwnd)
     {
+        List<ShelvedWindowEntry> snapshot;
+        int version;
         lock (SyncRoot)
         {
-            var entries = LoadEntries();
-            if (entries.RemoveAll(entry => entry.Hwnd == hwnd.ToInt64()) > 0)
+            var entries = _cachedEntries ??= LoadEntries();
+            if (entries.RemoveAll(entry => entry.Hwnd == hwnd.ToInt64()) == 0)
             {
-                SaveEntries(entries);
+                return;
             }
+
+            snapshot = [.. entries];
+            version = ++_pendingWriteVersion;
         }
+
+        QueuePersistSnapshot(snapshot, version);
     }
 
     public static void RestoreRegisteredWindows()
@@ -44,6 +58,7 @@ internal static class ShelvedWindowRegistry
         lock (SyncRoot)
         {
             var entries = LoadEntries();
+            _cachedEntries = entries;
             if (entries.Count == 0)
             {
                 return;
@@ -64,8 +79,33 @@ internal static class ShelvedWindowRegistry
                 }
             }
 
+            _cachedEntries = remaining;
+            _pendingWriteVersion++;
             SaveEntries(remaining);
         }
+    }
+
+    private static void QueuePersistSnapshot(List<ShelvedWindowEntry> snapshot, int version)
+    {
+        _ = Task.Run(() =>
+        {
+            lock (SyncRoot)
+            {
+                if (version != _pendingWriteVersion)
+                {
+                    return;
+                }
+
+                try
+                {
+                    SaveEntries(snapshot);
+                }
+                catch
+                {
+                    // Registry persistence failure must not crash or stall shelf operations.
+                }
+            }
+        });
     }
 
     private static bool TryRestore(IntPtr hwnd, ShelvedWindowEntry entry)

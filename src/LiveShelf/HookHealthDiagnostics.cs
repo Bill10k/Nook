@@ -81,19 +81,53 @@ internal sealed class HookHealthDiagnostics
             return;
         }
 
+        string json;
         lock (_lock)
         {
             try
             {
                 var snapshot = BuildSnapshot(sessions, cards);
-                File.WriteAllText(_filePath, snapshot.ToJsonString(JsonOptions));
+                json = snapshot.ToJsonString(JsonOptions);
                 _lastWriteUtc = DateTime.UtcNow;
             }
             catch (Exception ex)
             {
                 _recentErrors.Enqueue($"{DateTimeOffset.UtcNow:O} write failed: {ex.Message}");
+                return;
             }
         }
+
+        if (!throttle)
+        {
+            lock (_lock)
+            {
+                try
+                {
+                    File.WriteAllText(_filePath, json);
+                }
+                catch (Exception ex)
+                {
+                    _recentErrors.Enqueue($"{DateTimeOffset.UtcNow:O} write failed: {ex.Message}");
+                }
+            }
+
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            lock (_lock)
+            {
+                try
+                {
+                    File.WriteAllText(_filePath, json);
+                }
+                catch (Exception ex)
+                {
+                    _recentErrors.Enqueue($"{DateTimeOffset.UtcNow:O} write failed: {ex.Message}");
+                }
+            }
+        });
     }
 
     private JsonObject BuildSnapshot(IReadOnlyCollection<AgentSession> sessions, IReadOnlyCollection<ShelvedWindow> cards)

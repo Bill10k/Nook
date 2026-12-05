@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.Diagnostics;
 using System.IO;
 using System.Text.RegularExpressions;
@@ -32,6 +34,11 @@ internal sealed class WindowShelver
     private readonly AgentSessionRegistry _agentSessions;
     private readonly HookHealthDiagnostics _hookHealth = new();
     private readonly MediaSessionService _mediaSessionService;
+    private readonly HashSet<ShelvedWindow> _inFlightContentProbes = [];
+    private readonly BlockingCollection<(ShelvedWindow Item, string ExePath, string Aumid, IntPtr Hwnd, int PixelSize)> _iconQueue = [];
+    private readonly Thread _iconWorkerThread;
+    private readonly NativeMethods.WinEventDelegate? _foregroundWinEventDelegate;
+    private IntPtr _foregroundWinEventHook;
     private IReadOnlyList<MediaSessionSnapshot> _latestMediaSessions = [];
     private IntPtr _lastForegroundWindow;
     private bool _isRestoringAll;
@@ -57,7 +64,25 @@ internal sealed class WindowShelver
             Interval = TimeSpan.FromSeconds(1)
         };
         _monitorTimer.Tick += MonitorTimer_Tick;
-        _monitorTimer.Start();
+        _items.CollectionChanged += Items_CollectionChanged;
+
+        _foregroundWinEventDelegate = OnForegroundChangedWinEvent;
+        _foregroundWinEventHook = NativeMethods.SetWinEventHook(
+            NativeMethods.EVENT_SYSTEM_FOREGROUND,
+            NativeMethods.EVENT_SYSTEM_FOREGROUND,
+            IntPtr.Zero,
+            _foregroundWinEventDelegate,
+            0,
+            0,
+            NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS);
+
+        _iconWorkerThread = new Thread(RunIconExtractionLoop)
+        {
+            IsBackground = true,
+            Name = "NookIconExtractor"
+        };
+        _iconWorkerThread.SetApartmentState(ApartmentState.STA);
+        _iconWorkerThread.Start();
 
         _eventBridge = new ShelfEventBridge();
         _eventBridge.EventReceived += EventBridge_EventReceived;
@@ -73,6 +98,8 @@ internal sealed class WindowShelver
         _mediaSessionService = new MediaSessionService();
         _mediaSessionService.SessionsChanged += MediaSessionService_SessionsChanged;
         _mediaSessionService.Start();
+
+        UpdateMonitorTimerState();
     }
 
     public event EventHandler<string>? StatusChanged;
@@ -86,16 +113,8 @@ internal sealed class WindowShelver
     public ShelvedWindow ShelfForegroundWindow()
     {
         var log = new ShelvingAttemptLog();
-        ShelvedWindow? item = null;
-        ShelfTarget? shelfTarget = null;
-        var cardVisible = false;
-        var sourceParked = false;
-        var finalResult = "rollback";
-        var thumbnailHandle = IntPtr.Zero;
-
         var sourceHwnd = NativeMethods.GetForegroundWindow();
-        var foregroundBefore = sourceHwnd;
-        log.Add($"foreground.before={ShelvingAttemptLog.FormatHwnd(foregroundBefore)}");
+        log.Add($"foreground.before={ShelvingAttemptLog.FormatHwnd(sourceHwnd)}");
 
         if (_isShelfWindow(sourceHwnd))
         {
@@ -110,15 +129,41 @@ internal sealed class WindowShelver
             else
             {
                 log.Add("final=rollback reason=Foreground is OpenShelf; ignoring hotkey");
+                log.Flush();
                 throw new InvalidOperationException("Foreground is OpenShelf; ignoring hotkey");
             }
         }
+
+        return ShelveWindowInternal(sourceHwnd, log);
+    }
+
+    internal ShelvedWindow ShelveWindow(IntPtr sourceHwnd)
+    {
+        var log = new ShelvingAttemptLog();
+        log.Add($"shelve.target={ShelvingAttemptLog.FormatHwnd(sourceHwnd)}");
+        return ShelveWindowInternal(sourceHwnd, log);
+    }
+
+    private ShelvedWindow ShelveWindowInternal(IntPtr sourceHwnd, ShelvingAttemptLog log)
+    {
+        ShelvedWindow? item = null;
+        ShelfTarget? shelfTarget = null;
+        var cardVisible = false;
+        var sourceParked = false;
+        var rollbackHandled = false;
+        var finalResult = "rollback";
+        var thumbnailHandle = IntPtr.Zero;
 
         try
         {
             if (_items.Any(existing => existing.SourceHwnd == sourceHwnd))
             {
                 throw new InvalidOperationException("Window is already shelved");
+            }
+
+            if (!NativeMethods.IsNormalAppWindow(sourceHwnd, IntPtr.Zero, out var reason))
+            {
+                throw new InvalidOperationException(reason);
             }
 
             var title = NativeMethods.GetWindowTitle(sourceHwnd);
@@ -132,15 +177,36 @@ internal sealed class WindowShelver
             log.Add(
                 $"source hwnd={ShelvingAttemptLog.FormatHwnd(sourceHwnd)} title=\"{title}\" pid={processId} process=\"{processName}\" rect={ShelvingAttemptLog.FormatRect(currentRect)}");
 
-            if (!NativeMethods.IsNormalAppWindow(sourceHwnd, IntPtr.Zero, out var reason))
-            {
-                throw new InvalidOperationException(reason);
-            }
-
             var placement = NativeMethods.WINDOWPLACEMENT.Create();
             if (!NativeMethods.GetWindowPlacement(sourceHwnd, ref placement))
             {
                 NativeMethods.ThrowLastWin32Error("GetWindowPlacement");
+            }
+
+            log.Add(
+                $"source.state visible={NativeMethods.IsWindowVisible(sourceHwnd)} showCmd={placement.ShowCmd} normalPos={ShelvingAttemptLog.FormatRect(placement.NormalPosition)}");
+
+            if (IsBlockedShelvingProcess(processName))
+            {
+                throw new InvalidOperationException($"{FormatProcessDisplayName(processName, processName)} cannot be shelved");
+            }
+
+            var canModify = NativeMethods.CanManipulateProcessWindow(
+                processId,
+                out var selfRid,
+                out var targetRid,
+                out var integrityError,
+                out var uipiDiagnostic);
+            log.Add(
+                $"uipi.check hwnd={ShelvingAttemptLog.FormatHwnd(sourceHwnd)} pid={processId} selfIL=0x{selfRid:X} targetIL=0x{targetRid:X} err={integrityError} canModify={canModify}");
+            if (!canModify)
+            {
+                finalResult = "rejected-uipi";
+                var displayName = FormatProcessDisplayName(processName, title);
+                var message = $"Cannot shelve {displayName}: elevated window requires running Nook as administrator ({uipiDiagnostic})";
+                log.Add($"uipi.reject message=\"{message}\"");
+                StatusChanged?.Invoke(this, message);
+                throw new InvalidOperationException(message);
             }
 
             shelfTarget = _resolveShelfTarget(sourceHwnd, currentRect)
@@ -157,9 +223,14 @@ internal sealed class WindowShelver
             log.Add(
                 $"shelf hwnd={ShelvingAttemptLog.FormatHwnd(shelfTarget.ShelfHwnd)} bounds={ShelvingAttemptLog.FormatRect(shelfBounds)} visible={NativeMethods.IsWindowVisible(shelfTarget.ShelfHwnd)} opacity={shelfTarget.Window.Opacity:0.###} cards.before={shelfTarget.Items.Count}");
 
-            if (IsBlockedShelvingProcess(processName))
+            var identity = NativeMethods.ResolveApplicationIdentity(sourceHwnd, processId);
+            var effectiveProcessName = identity.EffectivePid != processId
+                ? NativeMethods.GetProcessName(identity.EffectiveHwnd)
+                : processName;
+            if (!string.IsNullOrWhiteSpace(effectiveProcessName) &&
+                !string.Equals(effectiveProcessName, "Unknown", StringComparison.OrdinalIgnoreCase))
             {
-                throw new InvalidOperationException($"{FormatProcessDisplayName(processName, processName)} cannot be shelved");
+                processName = effectiveProcessName;
             }
 
             var sourcePolicy = SourceWindowPolicyRules.Classify(processName, isMediaCard: false);
@@ -178,13 +249,29 @@ internal sealed class WindowShelver
             item.MonitorBounds = shelfTarget.Monitor.WorkArea;
             item.ThumbnailShelfHwnd = shelfTarget.ShelfHwnd;
             item.IsShelvingTransactionPending = true;
-            item.ExePath = NativeMethods.GetProcessExePath(processId);
-            var initialText = ShouldProbeWindowContent(processName, title)
-                ? WindowContentProbe.TryCapture(sourceHwnd)?.Text ?? string.Empty
-                : string.Empty;
-            item.IsAgentLikeSession = LooksLikeAgentSession(processName, title, initialText);
-            item.SuspectedAgent = InferSuspectedAgent(processName, title, item.ExePath, initialText);
-            item.PossibleCwd = InferPossibleCwd(title, initialText);
+            item.EffectiveIconHwnd = identity.EffectiveHwnd;
+            item.AppUserModelId = identity.AppUserModelId;
+            item.ExePath = identity.ExePath;
+            item.IconPixelSize = Math.Clamp((int)Math.Ceiling(48 * (shelfTarget.Monitor.DpiX / 96.0)), 48, 128);
+            var cachedIcon = AppIconExtractor.TryGetCached(item.ExePath, item.AppUserModelId, item.IconPixelSize);
+            if (cachedIcon is not null)
+            {
+                item.SetExtractedIcon(cachedIcon);
+            }
+            else if (!_iconQueue.IsAddingCompleted)
+            {
+                try
+                {
+                    _iconQueue.Add((item, item.ExePath, item.AppUserModelId, item.EffectiveIconHwnd, item.IconPixelSize));
+                }
+                catch (InvalidOperationException)
+                {
+                }
+            }
+
+            item.IsAgentLikeSession = LooksLikeAgentSession(processName, title, string.Empty);
+            item.SuspectedAgent = InferSuspectedAgent(processName, title, item.ExePath, string.Empty);
+            item.PossibleCwd = InferPossibleCwd(title, string.Empty);
 
             _items.Add(item);
             _addItemToShelf(item, shelfTarget);
@@ -204,21 +291,23 @@ internal sealed class WindowShelver
             log.Add(
                 $"card id={item.Id} shelf={ShelvingAttemptLog.FormatHwnd(shelfTarget.ShelfHwnd)} bounds={ShelvingAttemptLog.FormatRect(cardBounds)} cards.after={shelfTarget.Items.Count}");
 
-            var registerResult = NativeMethods.DwmRegisterThumbnail(shelfTarget.ShelfHwnd, sourceHwnd, out thumbnailHandle);
+            var registerResult = NativeMethods.DwmRegisterThumbnail(shelfTarget.ShelfHwnd, sourceHwnd, out var probeThumbnailHandle);
             item.LastDwmRegisterResult = registerResult;
             log.Add(
-                $"dwm.register destination={ShelvingAttemptLog.FormatHwnd(shelfTarget.ShelfHwnd)} source={ShelvingAttemptLog.FormatHwnd(sourceHwnd)} hr=0x{registerResult:X8} handle={ShelvingAttemptLog.FormatHwnd(thumbnailHandle)}");
-            if (registerResult >= 0 && thumbnailHandle != IntPtr.Zero)
+                $"dwm.register destination={ShelvingAttemptLog.FormatHwnd(shelfTarget.ShelfHwnd)} source={ShelvingAttemptLog.FormatHwnd(sourceHwnd)} hr=0x{registerResult:X8} handle={ShelvingAttemptLog.FormatHwnd(probeThumbnailHandle)}");
+            if (registerResult >= 0 && probeThumbnailHandle != IntPtr.Zero)
             {
-                item.ThumbnailHandle = thumbnailHandle;
-                var updateResult = shelfTarget.Window.UpdateThumbnailDestinationForShelving(item);
-                log.Add(
-                    $"dwm.query hr=0x{item.LastDwmQueryResult:X8} dwm.update hr=0x{updateResult:X8} destination={ShelvingAttemptLog.FormatRect(item.LastThumbnailDestination)}");
-                if (updateResult < 0)
+                var queryResult = NativeMethods.DwmQueryThumbnailSourceSize(probeThumbnailHandle, out var initialSize);
+                item.LastDwmQueryResult = queryResult;
+                if (queryResult >= 0 && DwmThumbnailLayout.HasUsableSourceSize(initialSize))
                 {
-                    item.DowngradeToStatusOnlyPreview("Live preview unavailable");
-                    finalResult = "placeholder-only";
+                    item.LastThumbnailSourceSize = initialSize;
                 }
+
+                log.Add(
+                    $"dwm.query hr=0x{queryResult:X8} size={initialSize.Width}x{initialSize.Height}");
+                // Keep dock HWND free of idle thumbnail registrations; live thumbnails are registered directly on the preview window when opened.
+                NativeMethods.DwmUnregisterThumbnail(probeThumbnailHandle);
             }
             else
             {
@@ -229,26 +318,100 @@ internal sealed class WindowShelver
             try
             {
                 item.ParkedBounds = ParkSourceWindow(item);
+                var monitors = MonitorService.GetMonitors();
+                var virtualScreen = NativeMethods.GetVirtualScreenRect();
+                var hasActualRect = NativeMethods.GetWindowRect(item.SourceHwnd, out var actualRect);
+
+                // Some DPI-rescaling or Electron windows rescale/clamp coordinates when moved just past
+                // a monitor edge (e.g. X/1.25 falling back onto a display). Retry once well outside
+                // the virtual desktop before declaring parking failed.
+                if (hasActualRect && MonitorGeometry.HasVisibleMonitorOverlap(actualRect, monitors))
+                {
+                    var farMarginPx = Math.Max(1920, virtualScreen.Width);
+                    log.Add(
+                        $"source.park.retry marginPx={farMarginPx} firstActual={ShelvingAttemptLog.FormatRect(actualRect)}");
+                    item.ParkedBounds = ParkSourceWindow(item, extraMarginPx: farMarginPx);
+                    hasActualRect = NativeMethods.GetWindowRect(item.SourceHwnd, out actualRect);
+                }
+
+                if (hasActualRect && MonitorGeometry.HasVisibleMonitorOverlap(actualRect, monitors))
+                {
+                    var actualPlacement = NativeMethods.WINDOWPLACEMENT.Create();
+                    NativeMethods.GetWindowPlacement(item.SourceHwnd, ref actualPlacement);
+                    log.Add(
+                        $"source.park.verify=false hwnd={ShelvingAttemptLog.FormatHwnd(item.SourceHwnd)} orig={ShelvingAttemptLog.FormatRect(item.OriginalSourceRect)} req={ShelvingAttemptLog.FormatRect(item.ParkedBounds)} actual={ShelvingAttemptLog.FormatRect(actualRect)} vis={NativeMethods.IsWindowVisible(item.SourceHwnd)} showCmd={actualPlacement.ShowCmd}");
+                    throw new InvalidOperationException(
+                        $"{FormatProcessDisplayName(processName, title)} remained visible on screen after parking (actual={ShelvingAttemptLog.FormatRect(actualRect)})");
+                }
+
                 sourceParked = true;
+                if (NativeMethods.DwmRegisterThumbnail(shelfTarget.ShelfHwnd, item.SourceHwnd, out var postParkProbe) >= 0 &&
+                    postParkProbe != IntPtr.Zero)
+                {
+                    if (NativeMethods.DwmQueryThumbnailSourceSize(postParkProbe, out var parkedSourceSize) >= 0 &&
+                        DwmThumbnailLayout.HasUsableSourceSize(parkedSourceSize))
+                    {
+                        item.LastThumbnailSourceSize = parkedSourceSize;
+                    }
+
+                    NativeMethods.DwmUnregisterThumbnail(postParkProbe);
+                }
+
                 ShelvedWindowRegistry.AddOrUpdate(item);
-                log.Add($"source.parked=true bounds={ShelvingAttemptLog.FormatRect(item.ParkedBounds)}");
+                var parkedActual = hasActualRect
+                    ? ShelvingAttemptLog.FormatRect(actualRect)
+                    : "unavailable";
+                log.Add(
+                    $"source.parked=true vscreen={ShelvingAttemptLog.FormatRect(virtualScreen)} calc={ShelvingAttemptLog.FormatRect(item.ParkedBounds)} actual={parkedActual}");
             }
             catch (Exception ex) when (ex is Win32InteropException or InvalidOperationException)
             {
-                RestoreSourceWindow(item, activate: false);
-                item.DowngradeToStatusOnlyPreview("Shelving incomplete; restore available");
-                item.SetBadge(ShelfBadgeKind.Error, "Source was not parked");
-                finalResult = "placeholder-only";
-                log.Add($"source.parked=false error=\"{ex.Message}\"");
+                var actualRect = default(NativeMethods.RECT);
+                var hasActualRect = NativeMethods.GetWindowRect(item.SourceHwnd, out actualRect);
+                var actualPlacement = NativeMethods.WINDOWPLACEMENT.Create();
+                NativeMethods.GetWindowPlacement(item.SourceHwnd, ref actualPlacement);
+                var nativeCode = ex is Win32InteropException win32Ex ? win32Ex.NativeErrorCode : 0;
+                var visibleNow = NativeMethods.IsWindowVisible(item.SourceHwnd);
+                log.Add(
+                    $"source.parked=false hwnd={ShelvingAttemptLog.FormatHwnd(item.SourceHwnd)} nativeErr={nativeCode} vis={visibleNow} showCmd={actualPlacement.ShowCmd} orig={ShelvingAttemptLog.FormatRect(item.OriginalSourceRect)} req={ShelvingAttemptLog.FormatRect(item.ParkedBounds)} actual={(hasActualRect ? ShelvingAttemptLog.FormatRect(actualRect) : "unavailable")} error=\"{ex.Message}\"");
+
+                // Only attempt window restoration if the window was actually moved from its original location
+                // and failure was not an access-denied UIPI rejection.
+                if (nativeCode != NativeMethods.ERROR_ACCESS_DENIED &&
+                    (!hasActualRect || !RectsEqual(actualRect, item.OriginalSourceRect)))
+                {
+                    RestoreSourceWindow(item, activate: false);
+                }
+
+                UnregisterThumbnail(item);
+                thumbnailHandle = IntPtr.Zero;
+                ShelvedWindowRegistry.Remove(item);
+                _removeItemFromShelf(item);
+                _items.Remove(item);
+                cardVisible = false;
+                rollbackHandled = true;
+                shelfTarget.Window.ParkWhenEmpty();
+                finalResult = "rollback";
+
+                var displayName = FormatProcessDisplayName(processName, title);
+                var userMessage = nativeCode == NativeMethods.ERROR_ACCESS_DENIED
+                    ? $"Cannot shelve {displayName}: elevated window requires running Nook as administrator ({ex.Message})"
+                    : $"Cannot shelve {displayName}: {ex.Message}";
+                StatusChanged?.Invoke(this, userMessage);
+                throw new InvalidOperationException(userMessage, ex);
             }
 
             _agentSessions.TryAutoLinkCard(item);
+            if (ShouldProbeWindowContent(processName, title))
+            {
+                _ = ProbeInitialWindowContentAsync(item);
+            }
             _mediaSessionService.RefreshSoon();
             StatusChanged?.Invoke(this, $"Shelved {item.ProcessName}");
             ThumbnailRefreshRequested?.Invoke(this, EventArgs.Empty);
             if (finalResult == "rollback")
             {
-                finalResult = item.ThumbnailHandle == IntPtr.Zero || item.IsPreviewStatusOnly
+                finalResult = item.LastDwmRegisterResult < 0 || item.IsPreviewStatusOnly
                     ? "placeholder-only"
                     : "success";
             }
@@ -257,21 +420,28 @@ internal sealed class WindowShelver
         }
         catch
         {
-            if (!cardVisible && item is not null)
+            if (!rollbackHandled)
             {
-                _removeItemFromShelf(item);
-                _items.Remove(item);
-                ShelvedWindowRegistry.Remove(item);
-            }
+                if (!cardVisible && item is not null)
+                {
+                    _removeItemFromShelf(item);
+                    _items.Remove(item);
+                    ShelvedWindowRegistry.Remove(item);
+                }
+                else if (!cardVisible && shelfTarget is not null)
+                {
+                    shelfTarget.Window.ParkWhenEmpty();
+                }
 
-            if (!sourceParked && item is not null)
-            {
-                RestoreSourceWindow(item, activate: false);
-            }
+                if (!sourceParked && item is not null)
+                {
+                    RestoreSourceWindow(item, activate: false);
+                }
 
-            if (!cardVisible && thumbnailHandle != IntPtr.Zero)
-            {
-                NativeMethods.DwmUnregisterThumbnail(thumbnailHandle);
+                if (!cardVisible && thumbnailHandle != IntPtr.Zero)
+                {
+                    NativeMethods.DwmUnregisterThumbnail(thumbnailHandle);
+                }
             }
 
             throw;
@@ -285,6 +455,217 @@ internal sealed class WindowShelver
         }
     }
 
+    // Taskbar-style Peek: temporarily show the real window at its original place without activating it.
+    internal bool BeginWindowPeek(ShelvedWindow item)
+    {
+        if (_isRestoringAll || !_items.Contains(item))
+        {
+            return false;
+        }
+
+        // A hide whose verification failed can leave the phase stale while the window actually settled
+        // offscreen. Trust the real position, not the bookkeeping.
+        if (item.PeekPhase != PeekPhase.Shelved &&
+            NativeMethods.IsWindow(item.SourceHwnd) &&
+            NativeMethods.GetWindowRect(item.SourceHwnd, out var currentRect) &&
+            !MonitorGeometry.HasVisibleMonitorOverlap(currentRect, MonitorService.GetMonitors()))
+        {
+            item.PeekPhase = PeekPhase.Shelved;
+        }
+
+        var next = WindowPeekRules.Next(item.PeekPhase, PeekEvent.PointerEnter, out var reveal, out _);
+        if (!reveal)
+        {
+            item.PeekPhase = next;
+            return true;
+        }
+
+        if (!item.IsSourceAlive || !NativeMethods.IsWindow(item.SourceHwnd))
+        {
+            return false;
+        }
+
+        if (!NativeMethods.CanManipulateProcessWindow(item.SourceProcessId, out _, out _, out _, out var uipiDetail))
+        {
+            StatusChanged?.Invoke(this, $"Peek unavailable: {uipiDetail}");
+            return false;
+        }
+
+        try
+        {
+            RevealSourceForPeek(item);
+        }
+        catch (Exception ex)
+        {
+            // Never leave a half-revealed window behind: try to put it back and say what happened.
+            var parked = TryParkVerified(item, out var parkError);
+            StatusChanged?.Invoke(
+                this,
+                parked ? $"Peek failed: {ex.Message}" : $"Peek failed: {ex.Message}; window may be visible ({parkError})");
+            return false;
+        }
+
+        item.PeekPhase = next;
+        return true;
+    }
+
+    internal bool RequestPeekDismiss(ShelvedWindow item)
+    {
+        var next = WindowPeekRules.Next(item.PeekPhase, PeekEvent.PointerLeave, out _, out _);
+        var changed = next != item.PeekPhase;
+        item.PeekPhase = next;
+        return changed;
+    }
+
+    internal bool EndWindowPeek(ShelvedWindow item, bool force = false)
+    {
+        var next = WindowPeekRules.Next(
+            item.PeekPhase,
+            force ? PeekEvent.ForceEnd : PeekEvent.DismissElapsed,
+            out _,
+            out var park);
+        if (!park)
+        {
+            return false;
+        }
+
+        if (!_items.Contains(item) || !NativeMethods.IsWindow(item.SourceHwnd))
+        {
+            item.PeekPhase = PeekPhase.Shelved;
+            return false;
+        }
+
+        if (!TryParkVerified(item, out var error))
+        {
+            // Phase stays PeekVisible-ish so the window is not reported as shelved while it is still visible.
+            StatusChanged?.Invoke(this, $"Peek hide failed: {error}");
+            return false;
+        }
+
+        item.PeekPhase = next;
+        return true;
+    }
+
+    // Permanent restore/removal: drop Peek bookkeeping without moving the window.
+    internal void ResetPeekState(ShelvedWindow item)
+    {
+        item.PeekPhase = PeekPhase.Shelved;
+    }
+
+    private static void RevealSourceForPeek(ShelvedWindow item)
+    {
+        var previousForeground = NativeMethods.GetForegroundWindow();
+
+        // Maximized windows are shown at their saved maximized rectangle but stay in the normal state the
+        // parked window already has. A real maximize/un-maximize costs ~1.5s inside the app, un-maximizing
+        // via SetWindowPlacement is clamped back onto the desktop (visible), and neither is needed for a
+        // transient preview. Permanent restore still applies OriginalPlacement (real maximize).
+        var rect = GetSafeRestoreRect(item);
+        if (!NativeMethods.SetWindowPos(
+                item.SourceHwnd,
+                NativeMethods.HWND_TOP,
+                rect.Left,
+                rect.Top,
+                rect.Width,
+                rect.Height,
+                NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER | NativeMethods.SWP_SHOWWINDOW))
+        {
+            NativeMethods.ThrowLastWin32Error("SetWindowPos");
+        }
+
+        // Defensive: if the OS activated the peeked window anyway, hand focus straight back.
+        if (previousForeground != IntPtr.Zero &&
+            previousForeground != item.SourceHwnd &&
+            NativeMethods.GetForegroundWindow() == item.SourceHwnd)
+        {
+            NativeMethods.SetForegroundWindow(previousForeground);
+        }
+    }
+
+    // First choice for hiding a peeked window: one direct SetWindowPos to a spot beside the window's own
+    // monitor, so no cross-DPI rescale, no intermediate on-screen position and no retry is needed.
+    private bool TryParkBesideHomeMonitor(ShelvedWindow item, IReadOnlyList<DisplayMonitor> monitors)
+    {
+        if (NativeMethods.IsZoomed(item.SourceHwnd))
+        {
+            return false;
+        }
+
+        var target = MonitorGeometry.GetSameDpiParkingRect(
+            item.OriginalSourceRect,
+            item.MonitorBounds,
+            NativeMethods.GetVirtualScreenRect(),
+            monitors);
+        if (target is not { } rect)
+        {
+            return false;
+        }
+
+        var preserveSize = SourceWindowPolicyRules.RequiresSourceSizePreservation(item.SourceWindowPolicy);
+        var moved = NativeMethods.SetWindowPos(
+            item.SourceHwnd,
+            NativeMethods.HWND_BOTTOM,
+            rect.Left,
+            rect.Top,
+            preserveSize ? 0 : rect.Width,
+            preserveSize ? 0 : rect.Height,
+            preserveSize
+                ? SourceWindowPolicyRules.GetLivePreviewParkFlags()
+                : SourceWindowPolicyRules.GetNormalParkFlags());
+        if (!moved)
+        {
+            Trace.WriteLine(
+                $"LiveShelf peek hide SetWindowPos failed card={item.Id} hwnd=0x{item.SourceHwnd.ToInt64():X} win32={System.Runtime.InteropServices.Marshal.GetLastWin32Error()}");
+            return false;
+        }
+
+        if (!NativeMethods.GetWindowRect(item.SourceHwnd, out var actual) ||
+            MonitorGeometry.HasVisibleMonitorOverlap(actual, monitors))
+        {
+            Trace.WriteLine(
+                $"LiveShelf peek hide beside-home park not verified card={item.Id} requested={ShelvingAttemptLog.FormatRect(rect)} actual={ShelvingAttemptLog.FormatRect(actual)}");
+            return false;
+        }
+
+        item.ParkedBounds = rect;
+        return true;
+    }
+
+    // Same park + overlap verification (with far-margin retry) that shelving uses, without throwing.
+    private bool TryParkVerified(ShelvedWindow item, out string error)
+    {
+        error = string.Empty;
+        try
+        {
+            var monitors = MonitorService.GetMonitors();
+            if (TryParkBesideHomeMonitor(item, monitors))
+            {
+                return true;
+            }
+
+            item.ParkedBounds = ParkSourceWindow(item);
+            if (NativeMethods.GetWindowRect(item.SourceHwnd, out var actual) &&
+                MonitorGeometry.HasVisibleMonitorOverlap(actual, monitors))
+            {
+                var farMarginPx = Math.Max(1920, NativeMethods.GetVirtualScreenRect().Width);
+                item.ParkedBounds = ParkSourceWindow(item, extraMarginPx: farMarginPx);
+                if (NativeMethods.GetWindowRect(item.SourceHwnd, out actual) &&
+                    MonitorGeometry.HasVisibleMonitorOverlap(actual, monitors))
+                {
+                    error = $"window remained visible after parking (actual={ShelvingAttemptLog.FormatRect(actual)})";
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+    }
+
     public void Restore(ShelvedWindow item)
     {
         if (!_items.Contains(item))
@@ -292,6 +673,8 @@ internal sealed class WindowShelver
             return;
         }
 
+        item.PeekPhase = PeekPhase.Shelved;
+        _inFlightContentProbes.Remove(item);
         _agentSessions.UnlinkCard(item);
         UnregisterThumbnail(item);
 
@@ -310,6 +693,9 @@ internal sealed class WindowShelver
             return;
         }
 
+        item.PeekPhase = PeekPhase.Shelved;
+
+        _inFlightContentProbes.Remove(item);
         _agentSessions.UnlinkCard(item);
         UnregisterThumbnail(item);
 
@@ -332,6 +718,9 @@ internal sealed class WindowShelver
             return;
         }
 
+        item.PeekPhase = PeekPhase.Shelved;
+
+        _inFlightContentProbes.Remove(item);
         _agentSessions.UnlinkCard(item);
         UnregisterThumbnail(item);
 
@@ -365,7 +754,15 @@ internal sealed class WindowShelver
         }
 
         _isRestoringAll = true;
+        _inFlightContentProbes.Clear();
         _monitorTimer.Stop();
+        _items.CollectionChanged -= Items_CollectionChanged;
+        if (_foregroundWinEventHook != IntPtr.Zero)
+        {
+            NativeMethods.UnhookWinEvent(_foregroundWinEventHook);
+            _foregroundWinEventHook = IntPtr.Zero;
+        }
+        try { _iconQueue.CompleteAdding(); } catch { }
         _eventBridge.Dispose();
         _agentEventService.Dispose();
         _mediaSessionService.Dispose();
@@ -399,10 +796,256 @@ internal sealed class WindowShelver
         HideThumbnailPreview(item);
     }
 
+    internal void RefreshSourceMetadataForPreview(ShelvedWindow item, IntPtr probeHwnd)
+    {
+        if (!_items.Contains(item))
+        {
+            return;
+        }
+
+        if (!NativeMethods.IsWindow(item.SourceHwnd))
+        {
+            item.IsSourceAlive = false;
+            SetBadgeAndAlert(item, ShelfBadgeKind.Closed);
+            UnregisterThumbnail(item);
+            return;
+        }
+
+        item.IsSourceAlive = true;
+        UpdateWindowTitleIfChanged(item);
+        NudgeSourceWindowRepaint(item);
+
+        if (item.IsMediaCard || item.IsPreviewStatusOnly)
+        {
+            return;
+        }
+
+        if (item.ThumbnailHandle != IntPtr.Zero)
+        {
+            if (NativeMethods.DwmQueryThumbnailSourceSize(item.ThumbnailHandle, out var activeSize) >= 0 &&
+                DwmThumbnailLayout.HasUsableSourceSize(activeSize))
+            {
+                item.LastThumbnailSourceSize = activeSize;
+            }
+
+            return;
+        }
+
+        if (probeHwnd != IntPtr.Zero &&
+            NativeMethods.DwmRegisterThumbnail(probeHwnd, item.SourceHwnd, out var tempProbe) >= 0 &&
+            tempProbe != IntPtr.Zero)
+        {
+            if (NativeMethods.DwmQueryThumbnailSourceSize(tempProbe, out var queriedSize) >= 0 &&
+                DwmThumbnailLayout.HasUsableSourceSize(queriedSize))
+            {
+                item.LastThumbnailSourceSize = queriedSize;
+            }
+
+            NativeMethods.DwmUnregisterThumbnail(tempProbe);
+        }
+    }
+
+    internal void PrepareHoverPreview(ShelvedWindow item, IntPtr shelfHwnd)
+    {
+        if (!_items.Contains(item))
+        {
+            return;
+        }
+
+        if (!NativeMethods.IsWindow(item.SourceHwnd))
+        {
+            item.IsSourceAlive = false;
+            SetBadgeAndAlert(item, ShelfBadgeKind.Closed);
+            UnregisterThumbnail(item);
+            return;
+        }
+
+        item.IsSourceAlive = true;
+        UpdateWindowTitleIfChanged(item);
+
+        if (item.IsMediaCard || item.IsPreviewStatusOnly || shelfHwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        // Reuse the existing shared DWM thumbnail registration when already bound to this shelf HWND.
+        if (item.ThumbnailHandle != IntPtr.Zero && item.ThumbnailShelfHwnd == shelfHwnd)
+        {
+            var queryResult = NativeMethods.DwmQueryThumbnailSourceSize(item.ThumbnailHandle, out var sourceSize);
+            item.LastDwmQueryResult = queryResult;
+            if (queryResult < 0 || !DwmThumbnailLayout.HasUsableSourceSize(sourceSize))
+            {
+                RefreshThumbnailRegistration(item, unregisterFirst: true);
+                if (item.ThumbnailHandle != IntPtr.Zero)
+                {
+                    queryResult = NativeMethods.DwmQueryThumbnailSourceSize(item.ThumbnailHandle, out sourceSize);
+                    item.LastDwmQueryResult = queryResult;
+                }
+            }
+
+            if (item.ThumbnailHandle == IntPtr.Zero || queryResult < 0 || !DwmThumbnailLayout.HasUsableSourceSize(sourceSize))
+            {
+                item.SetHoverFallback(true, "Live preview unavailable");
+            }
+            else
+            {
+                item.LastThumbnailSourceSize = sourceSize;
+                item.SetHoverFallback(false, string.Empty);
+            }
+        }
+        else
+        {
+            // No shared handle on this shelf HWND yet: register a preview-specific handle.
+            item.ThumbnailShelfHwnd = shelfHwnd;
+            RefreshThumbnailRegistration(item, unregisterFirst: item.ThumbnailHandle != IntPtr.Zero);
+            item.IsThumbnailPreviewOwned = item.ThumbnailHandle != IntPtr.Zero;
+            if (item.ThumbnailHandle == IntPtr.Zero)
+            {
+                item.SetHoverFallback(true, "Live preview unavailable");
+            }
+            else
+            {
+                var queryResult = NativeMethods.DwmQueryThumbnailSourceSize(item.ThumbnailHandle, out var sourceSize);
+                item.LastDwmQueryResult = queryResult;
+                if (queryResult >= 0 && DwmThumbnailLayout.HasUsableSourceSize(sourceSize))
+                {
+                    item.LastThumbnailSourceSize = sourceSize;
+                    item.SetHoverFallback(false, string.Empty);
+                }
+                else
+                {
+                    item.SetHoverFallback(true, "Live preview paused while parked");
+                }
+            }
+        }
+
+        NudgeSourceWindowRepaint(item);
+    }
+
+    internal bool RefreshLivePreviewState(ShelvedWindow item)
+    {
+        if (!_items.Contains(item))
+        {
+            return false;
+        }
+
+        if (!NativeMethods.IsWindow(item.SourceHwnd))
+        {
+            if (item.IsSourceAlive)
+            {
+                item.IsSourceAlive = false;
+                SetBadgeAndAlert(item, ShelfBadgeKind.Closed);
+            }
+
+            UnregisterThumbnail(item);
+            return false;
+        }
+
+        item.IsSourceAlive = true;
+        UpdateWindowTitleIfChanged(item);
+
+        if (!item.IsMediaCard && !item.IsPreviewStatusOnly)
+        {
+            if (item.ThumbnailHandle == IntPtr.Zero ||
+                item.LastDwmQueryResult < 0 ||
+                item.LastDwmUpdateResult < 0)
+            {
+                var hadSharedHandle = item.ThumbnailHandle != IntPtr.Zero && !item.IsThumbnailPreviewOwned;
+                RefreshThumbnailRegistration(item, unregisterFirst: item.ThumbnailHandle != IntPtr.Zero);
+                if (!hadSharedHandle && item.ThumbnailHandle != IntPtr.Zero)
+                {
+                    item.IsThumbnailPreviewOwned = true;
+                }
+            }
+
+            if (item.ThumbnailHandle == IntPtr.Zero)
+            {
+                item.SetHoverFallback(true, "Live preview unavailable");
+            }
+            else
+            {
+                var queryResult = NativeMethods.DwmQueryThumbnailSourceSize(item.ThumbnailHandle, out var sourceSize);
+                item.LastDwmQueryResult = queryResult;
+                if (queryResult >= 0 && DwmThumbnailLayout.HasUsableSourceSize(sourceSize))
+                {
+                    item.LastThumbnailSourceSize = sourceSize;
+                    if (item.LastDwmUpdateResult >= 0)
+                    {
+                        item.SetHoverFallback(false, string.Empty);
+                    }
+                }
+                else
+                {
+                    item.SetHoverFallback(true, "Live preview paused while parked");
+                }
+            }
+
+            NudgeSourceWindowRepaint(item);
+        }
+
+        return true;
+    }
+
+    internal void SetThumbnailOpacity(ShelvedWindow item, byte opacity, bool visible)
+    {
+        if (!_items.Contains(item) ||
+            item.ThumbnailHandle == IntPtr.Zero ||
+            !item.IsSourceAlive ||
+            !ShouldShowThumbnail(item))
+        {
+            return;
+        }
+
+        var properties = new NativeMethods.DWM_THUMBNAIL_PROPERTIES
+        {
+            dwFlags = NativeMethods.DWM_TNP_VISIBLE | NativeMethods.DWM_TNP_OPACITY,
+            opacity = visible ? opacity : (byte)0,
+            fVisible = visible
+        };
+
+        NativeMethods.DwmUpdateThumbnailProperties(item.ThumbnailHandle, ref properties);
+    }
+
+    internal void ReleaseHoverPreviewThumbnail(ShelvedWindow item)
+    {
+        item.IsThumbnailVisible = false;
+        item.SetHoverFallback(false, string.Empty);
+        HideThumbnailPreview(item);
+
+        // Unregister only preview-specific registrations; preserve shared shelved-window handles.
+        if (item.IsThumbnailPreviewOwned)
+        {
+            UnregisterThumbnail(item);
+        }
+    }
+
+    private void UpdateWindowTitleIfChanged(ShelvedWindow item)
+    {
+        var title = NativeMethods.GetWindowTitle(item.SourceHwnd);
+        var nextTitle = string.IsNullOrWhiteSpace(title) ? item.ProcessName : title;
+        if (!string.Equals(item.Title, nextTitle, StringComparison.Ordinal))
+        {
+            item.Title = nextTitle;
+        }
+    }
+
+    private static void NudgeSourceWindowRepaint(ShelvedWindow item)
+    {
+        if (item.SourceHwnd == IntPtr.Zero || !NativeMethods.IsWindow(item.SourceHwnd))
+        {
+            return;
+        }
+
+        // Non-blocking invalidate so parked apps that pause painting while offscreen
+        // still queue a repaint for DWM thumbnail capture when hovered.
+        NativeMethods.InvalidateRect(item.SourceHwnd, IntPtr.Zero, false);
+    }
+
     public int UpdateThumbnailDestination(
         ShelvedWindow item,
         NativeMethods.RECT hostBounds,
-        NativeMethods.RECT visibleBounds)
+        NativeMethods.RECT visibleBounds,
+        byte targetOpacity = 255)
     {
         if (!item.IsSourceAlive)
         {
@@ -475,7 +1118,7 @@ internal sealed class WindowShelver
             dwFlags = flags,
             rcDestination = destination,
             rcSource = sourceRect,
-            opacity = item.IsThumbnailVisible && ShouldShowThumbnail(item) ? (byte)255 : (byte)0,
+            opacity = item.IsThumbnailVisible && ShouldShowThumbnail(item) ? targetOpacity : (byte)0,
             fVisible = item.IsThumbnailVisible && ShouldShowThumbnail(item),
             fSourceClientAreaOnly = false
         };
@@ -486,7 +1129,16 @@ internal sealed class WindowShelver
         if (updateResult < 0)
         {
             item.IsSourceAlive = NativeMethods.IsWindow(item.SourceHwnd);
+            if (item.IsThumbnailVisible)
+            {
+                item.SetHoverFallback(true, "Live preview refresh failed");
+            }
+
             RecordBadPreviewSample(item, "Live preview refresh failed");
+        }
+        else if (item.IsThumbnailVisible)
+        {
+            item.SetHoverFallback(!hasSourceSize, hasSourceSize ? string.Empty : "Live preview paused while parked");
         }
 
         return updateResult;
@@ -539,21 +1191,32 @@ internal sealed class WindowShelver
 
     private static NativeMethods.RECT ParkSourceWindow(
         ShelvedWindow item,
-        bool allowLivePreviewMoveToOriginal = false)
+        bool allowLivePreviewMoveToOriginal = false,
+        int extraMarginPx = 96)
     {
         return SourceWindowPolicyRules.RequiresSourceSizePreservation(item.SourceWindowPolicy)
-            ? ParkLivePreviewSourceWindow(item, allowLivePreviewMoveToOriginal)
-            : ParkNormalSourceWindow(item.SourceHwnd, item.OriginalSourceRect, item.MonitorBounds);
+            ? ParkLivePreviewSourceWindow(item, allowLivePreviewMoveToOriginal, extraMarginPx)
+            : ParkNormalSourceWindow(item.SourceHwnd, item.OriginalSourceRect, item.MonitorBounds, extraMarginPx);
     }
 
     private static NativeMethods.RECT ParkNormalSourceWindow(
         IntPtr sourceHwnd,
         NativeMethods.RECT currentRect,
-        NativeMethods.RECT monitorBounds)
+        NativeMethods.RECT monitorBounds,
+        int marginPx = 96)
     {
-        var parkedRect = GetParkedSourceRect(currentRect, monitorBounds);
+        var parkedRect = GetParkedSourceRect(currentRect, monitorBounds, marginPx);
 
-        NativeMethods.ShowWindow(sourceHwnd, NativeMethods.SW_RESTORE);
+        var placement = NativeMethods.WINDOWPLACEMENT.Create();
+        if (NativeMethods.GetWindowPlacement(sourceHwnd, ref placement) &&
+            (placement.ShowCmd == NativeMethods.SW_SHOWMAXIMIZED ||
+             placement.ShowCmd == NativeMethods.SW_SHOWMINIMIZED))
+        {
+            // Restore directly at the offscreen parking rect so maximized/minimized windows never flash onscreen.
+            placement.NormalPosition = parkedRect;
+            placement.ShowCmd = NativeMethods.SW_SHOWNOACTIVATE;
+            NativeMethods.SetWindowPlacement(sourceHwnd, ref placement);
+        }
 
         NativeMethods.SetWindowPos(
             sourceHwnd,
@@ -581,10 +1244,25 @@ internal sealed class WindowShelver
 
     private static NativeMethods.RECT ParkLivePreviewSourceWindow(
         ShelvedWindow item,
-        bool allowMoveToOriginal = false)
+        bool allowMoveToOriginal = false,
+        int marginPx = 96)
     {
         Trace.WriteLine(
             $"LiveShelf source demote once card={item.Id} hwnd=0x{item.SourceHwnd.ToInt64():X} policy={item.SourceWindowPolicy} moveToOriginal={allowMoveToOriginal}");
+        var parkedRect = GetParkedSourceRect(item.OriginalSourceRect, item.MonitorBounds, marginPx);
+        if (!allowMoveToOriginal)
+        {
+            var placement = NativeMethods.WINDOWPLACEMENT.Create();
+            if (NativeMethods.GetWindowPlacement(item.SourceHwnd, ref placement) &&
+                (placement.ShowCmd == NativeMethods.SW_SHOWMAXIMIZED ||
+                 placement.ShowCmd == NativeMethods.SW_SHOWMINIMIZED))
+            {
+                placement.NormalPosition = parkedRect;
+                placement.ShowCmd = NativeMethods.SW_SHOWNOACTIVATE;
+                NativeMethods.SetWindowPlacement(item.SourceHwnd, ref placement);
+            }
+        }
+
         NativeMethods.SetWindowPos(
             item.SourceHwnd,
             NativeMethods.HWND_NOTOPMOST,
@@ -595,7 +1273,6 @@ internal sealed class WindowShelver
             NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE);
 
         var flags = SourceWindowPolicyRules.GetLivePreviewParkFlags();
-        var parkedRect = GetParkedSourceRect(item.OriginalSourceRect, item.MonitorBounds);
         var x = parkedRect.Left;
         var y = parkedRect.Top;
         if (allowMoveToOriginal)
@@ -622,24 +1299,31 @@ internal sealed class WindowShelver
 
     private static NativeMethods.RECT GetParkedSourceRect(
         NativeMethods.RECT currentRect,
-        NativeMethods.RECT monitorBounds)
+        NativeMethods.RECT monitorBounds,
+        int marginPx = 96)
     {
-        var width = currentRect.Width;
-        var height = currentRect.Height;
-        var parkedX = monitorBounds.Right + 96;
-        var parkedY = monitorBounds.Top + 96;
+        return MonitorGeometry.GetOffscreenParkingRect(
+            currentRect,
+            monitorBounds,
+            NativeMethods.GetVirtualScreenRect(),
+            MonitorService.GetMonitors(),
+            marginPx);
+    }
 
-        return new NativeMethods.RECT(
-            parkedX,
-            parkedY,
-            parkedX + width,
-            parkedY + height);
+    private static bool RectsEqual(NativeMethods.RECT first, NativeMethods.RECT second)
+    {
+        return first.Left == second.Left &&
+               first.Top == second.Top &&
+               first.Right == second.Right &&
+               first.Bottom == second.Bottom;
     }
 
     private void RestoreForShutdown(ShelvedWindow item)
     {
         try
         {
+            item.PeekPhase = PeekPhase.Shelved;
+            _inFlightContentProbes.Remove(item);
             _agentSessions.UnlinkCard(item);
             UnregisterThumbnail(item);
             RestoreSourceWindow(item, activate: false);
@@ -661,7 +1345,15 @@ internal sealed class WindowShelver
 
         var placement = item.OriginalPlacement;
         placement.Length = NativeMethods.WINDOWPLACEMENT.Create().Length;
-        placement.NormalPosition = GetSafeRestoreRect(item);
+        var safeRestoreRect = GetSafeRestoreRect(item);
+        if (placement.ShowCmd != NativeMethods.SW_SHOWMAXIMIZED)
+        {
+            placement.NormalPosition = safeRestoreRect;
+        }
+        else
+        {
+            placement.NormalPosition = GetSafeMonitorRect(placement.NormalPosition, item.OriginalMonitorKey);
+        }
 
         RestoreLivePreviewSourceBounds(item, activate);
 
@@ -669,6 +1361,26 @@ internal sealed class WindowShelver
         NativeMethods.ShowWindow(
             item.SourceHwnd,
             placementApplied ? GetRestoreShowCommand(placement.ShowCmd) : NativeMethods.SW_RESTORE);
+
+        if (placement.ShowCmd != NativeMethods.SW_SHOWMAXIMIZED &&
+            safeRestoreRect.Width > 0 &&
+            safeRestoreRect.Height > 0)
+        {
+            var flags = NativeMethods.SWP_SHOWWINDOW | NativeMethods.SWP_NOOWNERZORDER;
+            if (!activate)
+            {
+                flags |= NativeMethods.SWP_NOACTIVATE;
+            }
+
+            NativeMethods.SetWindowPos(
+                item.SourceHwnd,
+                activate ? NativeMethods.HWND_TOP : NativeMethods.HWND_NOTOPMOST,
+                safeRestoreRect.Left,
+                safeRestoreRect.Top,
+                safeRestoreRect.Width,
+                safeRestoreRect.Height,
+                flags);
+        }
 
         if (activate)
         {
@@ -706,17 +1418,38 @@ internal sealed class WindowShelver
 
     private static NativeMethods.RECT GetSafeRestoreRect(ShelvedWindow item)
     {
+        return GetSafeMonitorRect(item.OriginalSourceRect, item.OriginalMonitorKey);
+    }
+
+    private static NativeMethods.RECT GetSafeMonitorRect(NativeMethods.RECT rect, string monitorKey)
+    {
         var monitors = MonitorService.GetMonitors();
         var monitor = monitors.FirstOrDefault(candidate =>
-            string.Equals(candidate.Key, item.OriginalMonitorKey, StringComparison.Ordinal));
+            string.Equals(candidate.Key, monitorKey, StringComparison.Ordinal));
         if (monitor.Key is null)
         {
             monitor = monitors.FirstOrDefault(candidate => candidate.IsPrimary, monitors.FirstOrDefault());
         }
 
-        return monitor.Key is null
-            ? item.OriginalSourceRect
-            : MonitorService.FitRectIntoWorkArea(item.OriginalSourceRect, monitor.WorkArea);
+        if (monitor.Key is null || rect.Width <= 0 || rect.Height <= 0)
+        {
+            return rect;
+        }
+
+        // Preserve exact bounds when already meaningfully on the target monitor (allows DWM invisible shadow frame).
+        const int shadowTolerancePx = 16;
+        var onTarget =
+            MonitorGeometry.GetIntersectionArea(rect, monitor.WorkArea) > 0 &&
+            rect.Left >= monitor.Bounds.Left - shadowTolerancePx &&
+            rect.Top >= monitor.Bounds.Top - shadowTolerancePx &&
+            rect.Right <= monitor.Bounds.Right + shadowTolerancePx &&
+            rect.Bottom <= monitor.Bounds.Bottom + shadowTolerancePx &&
+            rect.Width <= monitor.Bounds.Width + (shadowTolerancePx * 2) &&
+            rect.Height <= monitor.Bounds.Height + (shadowTolerancePx * 2);
+
+        return onTarget
+            ? rect
+            : MonitorService.FitRectIntoWorkArea(rect, monitor.WorkArea);
     }
 
     private static int GetRestoreShowCommand(int originalShowCommand)
@@ -730,61 +1463,162 @@ internal sealed class WindowShelver
         };
     }
 
-    private void MonitorTimer_Tick(object? sender, EventArgs e)
+    private void Items_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
-        var foregroundWindow = NativeMethods.GetForegroundWindow();
-        var virtualScreen = NativeMethods.GetVirtualScreenRect();
-        var now = DateTime.UtcNow;
-        if (foregroundWindow != _lastForegroundWindow)
+        UpdateMonitorTimerState();
+    }
+
+    private void OnForegroundChangedWinEvent(
+        IntPtr hWinEventHook,
+        uint eventType,
+        IntPtr hwnd,
+        int idObject,
+        int idChild,
+        uint dwEventThread,
+        uint dwmsEventTime)
+    {
+        if (hwnd != IntPtr.Zero &&
+            !_isShelfWindow(hwnd) &&
+            NativeMethods.IsNormalAppWindow(hwnd, IntPtr.Zero, out _))
         {
-            Trace.WriteLine($"LiveShelf foreground hwnd=0x{foregroundWindow.ToInt64():X}");
+            _lastForegroundWindow = hwnd;
+        }
+    }
+
+    private void UpdateMonitorTimerState()
+    {
+        if (_isRestoringAll)
+        {
+            _monitorTimer.Stop();
+            return;
         }
 
-        foreach (var item in _items.ToArray())
+        if (_items.Count > 0)
         {
-            if (!NativeMethods.IsWindow(item.SourceHwnd))
+            _monitorTimer.Interval = TimeSpan.FromSeconds(1);
+            if (!_monitorTimer.IsEnabled)
             {
-                if (item.IsSourceAlive)
-                {
-                    item.IsSourceAlive = false;
-                    SetBadgeAndAlert(item, ShelfBadgeKind.Closed);
-                }
-
-                UnregisterThumbnail(item);
-                continue;
+                _monitorTimer.Start();
             }
 
-            item.IsSourceAlive = true;
-            ObserveLivePreviewSourceWindow(item, virtualScreen);
+            return;
+        }
 
-            var title = NativeMethods.GetWindowTitle(item.SourceHwnd);
-            var nextTitle = string.IsNullOrWhiteSpace(title) ? item.ProcessName : title;
-            if (!string.Equals(item.Title, nextTitle, StringComparison.Ordinal))
+        if (_agentSessions.Sessions.Count > 0)
+        {
+            _monitorTimer.Interval = TimeSpan.FromSeconds(5);
+            if (!_monitorTimer.IsEnabled)
             {
-                item.Title = nextTitle;
-                item.LastObservedChangeUtc = now;
-                item.HasDetectedChange = true;
-                item.HasReportedStable = false;
-                item.IsAgentLikeSession |= LooksLikeAgentSession(item.ProcessName, item.Title);
-                if (!item.IsMediaCard && !item.HasLinkedAgentSession)
-                {
-                    SetBadgeAndAlert(item, GetTitleChangeBadge(item));
-                }
-
-                ApplyMediaSessions(_latestMediaSessions);
+                _monitorTimer.Start();
             }
 
-            ObserveWindowContent(item, now);
+            return;
+        }
+
+        _monitorTimer.Stop();
+    }
+
+    private void RunIconExtractionLoop()
+    {
+        try
+        {
+            foreach (var request in _iconQueue.GetConsumingEnumerable())
+            {
+                if (_isRestoringAll)
+                {
+                    break;
+                }
+
+                var icon = AppIconExtractor.ExtractForWindow(
+                    request.ExePath,
+                    request.Aumid,
+                    request.Hwnd,
+                    request.PixelSize);
+                try
+                {
+                    _dispatcher.BeginInvoke(() =>
+                    {
+                        if (!_isRestoringAll && _items.Contains(request.Item))
+                        {
+                            request.Item.SetExtractedIcon(icon);
+                        }
+                    }, DispatcherPriority.Background);
+                }
+                catch (InvalidOperationException)
+                {
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private void MonitorTimer_Tick(object? sender, EventArgs e)
+    {
+        if (_items.Count == 0 && _agentSessions.Sessions.Count == 0)
+        {
+            UpdateMonitorTimerState();
+            return;
+        }
+
+        var now = DateTime.UtcNow;
+        if (_items.Count > 0)
+        {
+            var virtualScreen = NativeMethods.GetVirtualScreenRect();
+            foreach (var item in _items.ToArray())
+            {
+                if (!NativeMethods.IsWindow(item.SourceHwnd))
+                {
+                    item.PeekPhase = PeekPhase.Shelved;
+                    if (item.IsSourceAlive)
+                    {
+                        item.IsSourceAlive = false;
+                        SetBadgeAndAlert(item, ShelfBadgeKind.Closed);
+                    }
+
+                    UnregisterThumbnail(item);
+                    continue;
+                }
+
+                item.IsSourceAlive = true;
+                ObserveLivePreviewSourceWindow(item, virtualScreen);
+
+                var title = NativeMethods.GetWindowTitle(item.SourceHwnd);
+                var nextTitle = string.IsNullOrWhiteSpace(title) ? item.ProcessName : title;
+                if (!string.Equals(item.Title, nextTitle, StringComparison.Ordinal))
+                {
+                    item.Title = nextTitle;
+                    item.LastObservedChangeUtc = now;
+                    item.HasDetectedChange = true;
+                    item.HasReportedStable = false;
+                    item.IsAgentLikeSession |= LooksLikeAgentSession(item.ProcessName, item.Title);
+                    if (!item.IsMediaCard && !item.HasLinkedAgentSession)
+                    {
+                        SetBadgeAndAlert(item, GetTitleChangeBadge(item));
+                    }
+
+                    ApplyMediaSessions(_latestMediaSessions);
+                }
+
+                ObserveWindowContent(item, now);
+            }
         }
 
         _agentSessions.SweepStaleSessions();
         _agentSessions.PruneOldUnlinkedSessions(now);
         _hookHealth.WriteSnapshot(_agentSessions.Sessions, _items);
-        if (foregroundWindow != IntPtr.Zero &&
-            !_isShelfWindow(foregroundWindow) &&
-            NativeMethods.IsNormalAppWindow(foregroundWindow, IntPtr.Zero, out _))
+        UpdateMonitorTimerState();
+
+        if (_foregroundWinEventHook == IntPtr.Zero)
         {
-            _lastForegroundWindow = foregroundWindow;
+            var foregroundWindow = NativeMethods.GetForegroundWindow();
+            if (foregroundWindow != IntPtr.Zero &&
+                !_isShelfWindow(foregroundWindow) &&
+                NativeMethods.IsNormalAppWindow(foregroundWindow, IntPtr.Zero, out _))
+            {
+                _lastForegroundWindow = foregroundWindow;
+            }
         }
     }
 
@@ -856,11 +1690,6 @@ internal sealed class WindowShelver
             RecordBadPreviewSample(item, "Live preview source rect changed unexpectedly");
             return;
         }
-
-        if (!IsMeaningfullyVisible(sourceRect, virtualScreen))
-        {
-            RecordBadPreviewSample(item, "Live preview source was parked offscreen");
-        }
     }
 
     private void RecordBadPreviewSample(ShelvedWindow item, string reason)
@@ -908,6 +1737,14 @@ internal sealed class WindowShelver
         }
 
         item.LivePreviewFailureCount = 0;
+        if (item.ThumbnailHandle == IntPtr.Zero ||
+            item.ThumbnailShelfHwnd == IntPtr.Zero ||
+            !item.IsThumbnailVisible)
+        {
+            ThumbnailRefreshRequested?.Invoke(this, EventArgs.Empty);
+            return;
+        }
+
         RefreshThumbnailRegistration(
             item,
             unregisterFirst: item.SourceWindowPolicy == SourceWindowPolicy.Media);
@@ -922,6 +1759,7 @@ internal sealed class WindowShelver
         {
             _agentSessions.ApplyEvent(agentEvent);
             _hookHealth.WriteSnapshot(_agentSessions.Sessions, _items);
+            UpdateMonitorTimerState();
         });
     }
 
@@ -1533,9 +2371,61 @@ internal sealed class WindowShelver
                text.Equals("ad", StringComparison.OrdinalIgnoreCase);
     }
 
+    private async Task ProbeInitialWindowContentAsync(ShelvedWindow item)
+    {
+        var sourceHwnd = item.SourceHwnd;
+        if (sourceHwnd == IntPtr.Zero || _isRestoringAll)
+        {
+            return;
+        }
+
+        WindowContentSnapshot? snapshot;
+        try
+        {
+            snapshot = await Task.Run(() => WindowContentProbe.TryCapture(sourceHwnd));
+        }
+        catch
+        {
+            return;
+        }
+
+        if (snapshot is null || _isRestoringAll)
+        {
+            return;
+        }
+
+        await _dispatcher.InvokeAsync(() =>
+        {
+            if (_isRestoringAll || !_items.Contains(item))
+            {
+                return;
+            }
+
+            var text = snapshot.Text;
+            item.IsAgentLikeSession |= LooksLikeAgentSession(item.ProcessName, item.Title, text);
+            if (string.IsNullOrWhiteSpace(item.SuspectedAgent))
+            {
+                item.SuspectedAgent = InferSuspectedAgent(item.ProcessName, item.Title, item.ExePath, text);
+            }
+
+            if (string.IsNullOrWhiteSpace(item.PossibleCwd))
+            {
+                item.PossibleCwd = InferPossibleCwd(item.Title, text);
+            }
+
+            if (!item.HasContentSnapshot)
+            {
+                item.HasContentSnapshot = true;
+                item.LastContentHash = snapshot.Hash;
+            }
+
+            _agentSessions.TryAutoLinkCard(item);
+        });
+    }
+
     private void ObserveWindowContent(ShelvedWindow item, DateTime now)
     {
-        if (item.IsMediaCard || item.HasLinkedAgentSession)
+        if (item.IsMediaCard || item.HasLinkedAgentSession || _inFlightContentProbes.Contains(item))
         {
             return;
         }
@@ -1551,8 +2441,45 @@ internal sealed class WindowShelver
         }
 
         item.LastStateProbeUtc = now;
+        _inFlightContentProbes.Add(item);
+        var sourceHwnd = item.SourceHwnd;
+        _ = ObserveWindowContentAsync(item, sourceHwnd);
+    }
 
-        var snapshot = WindowContentProbe.TryCapture(item.SourceHwnd);
+    private async Task ObserveWindowContentAsync(ShelvedWindow item, IntPtr sourceHwnd)
+    {
+        WindowContentSnapshot? snapshot = null;
+        try
+        {
+            if (!_isRestoringAll && sourceHwnd != IntPtr.Zero)
+            {
+                snapshot = await Task.Run(() => WindowContentProbe.TryCapture(sourceHwnd));
+            }
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            await _dispatcher.InvokeAsync(() =>
+            {
+                _inFlightContentProbes.Remove(item);
+                if (_isRestoringAll || !_items.Contains(item))
+                {
+                    return;
+                }
+
+                ApplyWindowContentSnapshot(item, snapshot, DateTime.UtcNow);
+            });
+        }
+        catch (InvalidOperationException)
+        {
+        }
+    }
+
+    private void ApplyWindowContentSnapshot(ShelvedWindow item, WindowContentSnapshot? snapshot, DateTime now)
+    {
         if (snapshot is null)
         {
             item.ConsecutiveUnchangedContentProbeCount = Math.Min(
@@ -2440,11 +3367,13 @@ internal sealed class WindowShelver
     {
         if (item.ThumbnailHandle == IntPtr.Zero)
         {
+            item.IsThumbnailPreviewOwned = false;
             return;
         }
 
         NativeMethods.DwmUnregisterThumbnail(item.ThumbnailHandle);
         item.ThumbnailHandle = IntPtr.Zero;
+        item.IsThumbnailPreviewOwned = false;
     }
 
     private void RefreshThumbnailRegistration(ShelvedWindow item, bool unregisterFirst = false)
@@ -2473,6 +3402,8 @@ internal sealed class WindowShelver
         }
 
         item.ThumbnailHandle = replacementHandle;
+        item.LastThumbnailDestination = default;
+        item.LastDwmUpdateResult = unchecked((int)0x80004005);
         if (oldHandle != IntPtr.Zero)
         {
             NativeMethods.DwmUnregisterThumbnail(oldHandle);

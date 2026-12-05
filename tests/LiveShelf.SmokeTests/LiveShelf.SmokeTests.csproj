@@ -43,6 +43,12 @@
              Link="ShelvedWindow.cs" />
     <Compile Include="..\..\src\LiveShelf\AppIconExtractor.cs"
              Link="AppIconExtractor.cs" />
+    <Compile Include="..\..\src\LiveShelf\DockLayoutPersistence.cs"
+             Link="DockLayoutPersistence.cs" />
+    <Compile Include="..\..\src\LiveShelf\HoverPreviewController.cs"
+             Link="HoverPreviewController.cs" />
+    <Compile Include="..\..\src\LiveShelf\WindowPeek.cs"
+             Link="WindowPeek.cs" />
     <Compile Include="..\..\src\LiveShelf\CrashLogger.cs"
              Link="CrashLogger.cs" />
   </ItemGroup>

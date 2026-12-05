@@ -146,7 +146,6 @@ internal sealed class MultiMonitorShelfManager : IDisposable
             return null;
         }
 
-        _window.AssignMonitorForShelving(monitor.Value);
         return new ShelfTarget(monitor.Value, _window.WindowHandle, _window, _window.Items);
     }
 
@@ -162,7 +161,14 @@ internal sealed class MultiMonitorShelfManager : IDisposable
 
     private void PrepareShelfTarget(ShelfTarget target)
     {
-        target.Window.ForceVisibleForShelving(out _, out _);
+        if (!target.Window.ForceVisibleForShelving(out _, out var reason))
+        {
+            target.Window.ParkWhenEmpty();
+            throw new InvalidOperationException(
+                string.IsNullOrWhiteSpace(reason)
+                    ? "Shelf window is not visibly ready"
+                    : reason);
+        }
     }
 
     private void RemoveItemFromShelf(ShelvedWindow item)
