@@ -25,6 +25,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private const int ToggleShelfHotkeyId = 0x4848;
     private const int EmergencyRestoreHotkeyId = 0x5252;
     private const int DebugShowShelvesHotkeyId = 0x4444;
+    private const int SettingsHotkeyId = 0x5353;
+    private const int SettingsHotkeyVirtualKey = 0xBC; // comma
     private const int HotkeyModifiers = NativeMethods.MOD_ALT | NativeMethods.MOD_CONTROL | NativeMethods.MOD_NOREPEAT;
     private const int EmergencyRestoreHotkeyModifiers = NativeMethods.MOD_ALT | NativeMethods.MOD_CONTROL | NativeMethods.MOD_SHIFT | NativeMethods.MOD_NOREPEAT;
     private const int ShelfHotkeyVirtualKey = 0x53; // S
@@ -36,8 +38,6 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private const int DockFadeInMs = 160;
     private const int DockFadeOutMs = 180;
     private const int IconEntryAnimationMs = 180;
-    private const int HoverShowDelayMs = 1000;
-    private const int HoverHideDelayMs = 250;
     private const int HoverFadeInMs = 150;
     private const int HoverFadeOutMs = 120;
     private const int HoverRefreshIntervalMs = 500;
@@ -62,6 +62,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private readonly DispatcherTimer _hoverHideTimer;
     private readonly DispatcherTimer _hoverRefreshTimer;
     private readonly DispatcherTimer _peekDismissTimer;
+    private ShadowWindow? _shadow;
+    private (double, double, double, bool) _appliedLayout;
     private readonly DispatcherTimer _dragShelfTimer;
     private ShelvedWindow? _peekItem;
 
@@ -87,6 +89,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private DockOrientation _dockOrientation = DockOrientation.Horizontal;
     private bool _hasCustomDockPosition;
+    private AxisAnchor? _anchorX;
+    private AxisAnchor? _anchorY;
     private int _dockLeftPx;
     private int _dockTopPx;
     private bool _isDraggingDock;
@@ -127,16 +131,19 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         Height = dockHeightDip;
         DataContext = this;
         Items.CollectionChanged += Items_CollectionChanged;
+        _appliedLayout = (SettingsService.Current.IconSize, SettingsService.Current.TileSpacing,
+            SettingsService.Current.PreviewScale, SettingsService.Current.PeekEnabled);
+        SettingsService.Changed += ApplySettings;
 
         _hoverShowTimer = new DispatcherTimer
         {
-            Interval = TimeSpan.FromMilliseconds(HoverShowDelayMs)
+            Interval = TimeSpan.FromMilliseconds(SettingsService.Current.HoverDelayMs)
         };
         _hoverShowTimer.Tick += HoverShowTimer_Tick;
 
         _hoverHideTimer = new DispatcherTimer
         {
-            Interval = TimeSpan.FromMilliseconds(HoverHideDelayMs)
+            Interval = TimeSpan.FromMilliseconds(SettingsService.Current.DismissDelayMs)
         };
         _hoverHideTimer.Tick += HoverHideTimer_Tick;
 
@@ -263,15 +270,23 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _dockLeftPx = leftPx;
         _dockTopPx = topPx;
 
+        // One shelve asks for this more than once; a dock already in place needs no second pass.
+        if (Opacity > 0.99 &&
+            _hasAppliedWindowBounds &&
+            _lastAppliedBoundsPx.Equals(new NativeMethods.RECT(leftPx, topPx, leftPx + dockWidthPx, topPx + dockHeightPx)) &&
+            NativeMethods.IsWindowVisible(_windowHandle) &&
+            NativeMethods.GetWindowRect(_windowHandle, out shelfBounds))
+        {
+            RootSurface.IsHitTestVisible = true;
+            return true;
+        }
+
         BeginAnimation(Window.LeftProperty, null);
         BeginAnimation(Window.TopProperty, null);
         BeginAnimation(FrameworkElement.WidthProperty, null);
         BeginAnimation(FrameworkElement.HeightProperty, null);
         BeginAnimation(UIElement.OpacityProperty, null);
-        Left = ScalePixelToDip(leftPx, _monitor.DpiX);
-        Top = ScalePixelToDip(topPx, _monitor.DpiY);
-        Width = dockWidthDip;
-        Height = dockHeightDip;
+        // No Left/Top/Width/Height here: each would move the window separately before the SetWindowPos below.
         Opacity = 1;
         DockSurface.Width = dockWidthDip;
         DockSurface.Height = dockHeightDip;
@@ -607,9 +622,13 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         SaveDockState();
         AbandonPeek();
+        SettingsService.Changed -= ApplySettings;
+        _shadow?.Close();
+        _shadow = null;
         _hoverShowTimer.Stop();
         _hoverHideTimer.Stop();
         _hoverRefreshTimer.Stop();
+        _peekDismissTimer.Stop();
         StopHoverFadeLoop();
         _dragShelfTimer.Stop();
         if (_moveSizeWinEventHook != IntPtr.Zero)
@@ -632,6 +651,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             NativeMethods.UnregisterHotKey(_windowHandle, ToggleShelfHotkeyId);
             NativeMethods.UnregisterHotKey(_windowHandle, EmergencyRestoreHotkeyId);
             NativeMethods.UnregisterHotKey(_windowHandle, DebugShowShelvesHotkeyId);
+            NativeMethods.UnregisterHotKey(_windowHandle, SettingsHotkeyId);
         }
 
         _source?.RemoveHook(WndProc);
@@ -716,8 +736,14 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (wParam.ToInt32() == EmergencyRestoreHotkeyId)
         {
             handled = true;
-            RestoreShelvedWindowsForShutdown();
-            StatusMessage = "Restored shelved windows";
+            RestoreAllShelvedWindows();
+            return IntPtr.Zero;
+        }
+
+        if (wParam.ToInt32() == SettingsHotkeyId)
+        {
+            handled = true;
+            SettingsWindow.ShowFor(this);
             return IntPtr.Zero;
         }
 
@@ -801,6 +827,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             EmergencyRestoreHotkeyId,
             EmergencyRestoreHotkeyModifiers,
             EmergencyRestoreHotkeyVirtualKey);
+        // Best effort: if another app owns it, the dock menu still opens Settings.
+        NativeMethods.RegisterHotKey(_windowHandle, SettingsHotkeyId, HotkeyModifiers, SettingsHotkeyVirtualKey);
         var debugShowShelvesHotkeyRegistered = NativeMethods.RegisterHotKey(
             _windowHandle,
             DebugShowShelvesHotkeyId,
@@ -847,11 +875,14 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     // Dock dragging (free positioning across monitors)
     private void DockSurface_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (e.Handled || !NativeMethods.GetCursorPos(out var cursor))
+        if (e.Handled)
         {
             return;
         }
 
+        // Where the button went down, not where the cursor is now: if the UI thread is busy (just after
+        // shelving, say) the pointer has already travelled, and that travel would be lost from the drag.
+        var cursor = NativeMethods.GetMessageCursorPos();
         ClearHoverPreviewImmediate();
         PositionShelfWindow(animate: false);
         BeginAnimation(Window.LeftProperty, null);
@@ -883,11 +914,16 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             return;
         }
 
+        MoveDraggedDock(cursor);
+        e.Handled = true;
+    }
+
+    private void MoveDraggedDock(NativeMethods.POINT cursor)
+    {
         var nextLeftPx = _dragStartDockLeftPx + (cursor.X - _dragStartCursorPx.X);
         var nextTopPx = _dragStartDockTopPx + (cursor.Y - _dragStartCursorPx.Y);
         if (nextLeftPx == _dockLeftPx && nextTopPx == _dockTopPx)
         {
-            e.Handled = true;
             return;
         }
 
@@ -929,9 +965,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                 swpFlags);
             _lastAppliedBoundsPx = new NativeMethods.RECT(nextLeftPx, nextTopPx, nextLeftPx + dockWidthPx, nextTopPx + dockHeightPx);
             _hasAppliedWindowBounds = true;
+            SyncShadow(_lastAppliedBoundsPx, visible: true);
         }
-
-        e.Handled = true;
     }
 
     private void DockSurface_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
@@ -941,11 +976,21 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             return;
         }
 
+        // Apply the release position: moves can still be queued, or coalesced away, when the button comes up.
+        var released = NativeMethods.GetMessageCursorPos();
+        MoveDraggedDock(released);
         _isDraggingDock = false;
         _dragCachedMonitors = [];
         if (DockSurface.IsMouseCaptured)
         {
             DockSurface.ReleaseMouseCapture();
+        }
+
+        // A plain click on the dock must not re-anchor it.
+        if (_dockLeftPx == _dragStartDockLeftPx && _dockTopPx == _dragStartDockTopPx)
+        {
+            e.Handled = true;
+            return;
         }
 
         var (dockWidthDip, dockHeightDip) = GetDockSizeDip();
@@ -958,11 +1003,72 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             dockHeightPx,
             _monitor.WorkArea);
         _hasCustomDockPosition = true;
+        CaptureDockAnchor(dockWidthPx, dockHeightPx);
         _hasAppliedWindowBounds = false;
 
         PositionShelfWindow(animate: false);
         SaveDockState();
         e.Handled = true;
+    }
+
+    // Opt-in hover diagnostics: create %LOCALAPPDATA%\LiveShelf\hover-trace.on before starting Nook.
+    private static readonly string? HoverTracePath = GetHoverTracePath();
+
+    private static string? GetHoverTracePath()
+    {
+        var root = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "LiveShelf");
+        return File.Exists(Path.Combine(root, "hover-trace.on")) ? Path.Combine(root, "logs", "hover.log") : null;
+    }
+
+    private void TraceHover(string reason, ShelvedWindow? item = null)
+    {
+        if (HoverTracePath is null)
+        {
+            return;
+        }
+
+        item ??= _hoveredItem;
+        NativeMethods.GetCursorPos(out var cursor);
+        try
+        {
+            File.AppendAllText(HoverTracePath,
+                $"{DateTime.Now:HH:mm:ss.fff} {reason} | app={item?.ProcessName} hwnd={item?.SourceHwnd} " +
+                $"hover={_hoverStateMachine.State} pending={_hoverStateMachine.PendingItem?.SourceHwnd} " +
+                $"active={_hoverStateMachine.ActiveItem?.SourceHwnd} peek={_peekItem?.SourceHwnd}/{item?.PeekPhase} " +
+                $"cursor={cursor.X},{cursor.Y}{Environment.NewLine}");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    // Tooltips open beyond the dock edge (WPF flips them to the other side when there is no room),
+    // so they never cover an icon or the dock.
+    private void DockToolTip_Opening(object sender, ToolTipEventArgs e)
+    {
+        if (sender is not FrameworkElement target || _isDraggingDock)
+        {
+            e.Handled = true;
+            return;
+        }
+
+        // The preview already names the window, so no tooltip once it is up.
+        if (target.Tag is ShelvedWindow item && ReferenceEquals(_hoveredItem, item))
+        {
+            e.Handled = true;
+            return;
+        }
+
+        var origin = target.TransformToAncestor(DockSurface).Transform(default);
+        var horizontal = _dockOrientation == DockOrientation.Horizontal;
+        ToolTipService.SetPlacement(target, horizontal
+            ? System.Windows.Controls.Primitives.PlacementMode.Top
+            : System.Windows.Controls.Primitives.PlacementMode.Right);
+        ToolTipService.SetPlacementRectangle(target, horizontal
+            ? new Rect(0, -origin.Y - 6, target.ActualWidth, DockSurface.ActualHeight + 12)
+            : new Rect(-origin.X - 6, 0, DockSurface.ActualWidth + 12, target.ActualHeight));
     }
 
     // Dock icon interactions
@@ -1013,6 +1119,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
 
         e.Handled = true;
+        AbandonPeekFor(item);
         ClearHoverPreviewImmediate();
         _shelver?.Restore(item);
     }
@@ -1021,14 +1128,11 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         if (_isDraggingDock || _isShelfHidden || GetItemFromSender(sender) is not { } item)
         {
+            TraceHover($"tile-enter ignored drag={_isDraggingDock} hidden={_isShelfHidden}");
             return;
         }
 
-        if (sender is FrameworkElement card)
-        {
-            AnimateIconScale(card, 1.08, 120);
-        }
-
+        TraceHover("tile-enter", item);
         if (_isHoverFadingOut &&
             ReferenceEquals(_hoveredItem, item) &&
             _previewWindow is { IsActivePreviewVisible: true })
@@ -1040,19 +1144,31 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _hoverStateMachine.OnIconEnter(item);
     }
 
+    // If a leave was dropped, WPF still thinks the pointer is on the tile and raises no new enter when it
+    // comes back, so movement on a tile that is neither pending nor shown counts as entering it.
+    private void Card_MouseMove(object sender, MouseEventArgs e)
+    {
+        if (GetItemFromSender(sender) is { } item &&
+            !_isDraggingDock &&
+            !_isShelfHidden &&
+            !ReferenceEquals(_hoverStateMachine.PendingItem, item) &&
+            (_isHoverFadingOut || !ReferenceEquals(_hoverStateMachine.ActiveItem, item)))
+        {
+            TraceHover("tile-move without enter", item);
+            Card_MouseEnter(sender, e);
+        }
+    }
+
     private void Card_MouseLeave(object sender, MouseEventArgs e)
     {
-        if (sender is FrameworkElement card)
-        {
-            AnimateIconScale(card, 1.0, 120);
-        }
-
         var item = GetItemFromSender(sender);
+        TraceHover("tile-leave", item);
         _hoverStateMachine.OnIconLeave(item, _previewWindow?.IsCursorOverCard() == true);
     }
 
     private void PreviewWindow_PreviewMouseEntered(object? sender, EventArgs e)
     {
+        TraceHover("preview-enter");
         _hoverStateMachine.OnPreviewEnter();
         BeginPeekForHoveredItem();
         if (_isHoverFadingOut &&
@@ -1066,6 +1182,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private void PreviewWindow_PreviewMouseLeft(object? sender, EventArgs e)
     {
+        TraceHover("preview-leave");
         _hoverStateMachine.OnPreviewLeave(IsCursorOverHoveredIconOrPreview());
         SchedulePeekDismiss();
     }
@@ -1101,7 +1218,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private void BeginPeekForHoveredItem()
     {
         _peekDismissTimer.Stop();
-        if (_hoveredItem is not { } item ||
+        if (!SettingsService.Current.PeekEnabled ||
+            _hoveredItem is not { } item ||
             _shelver is null ||
             _previewWindow is not { IsActivePreviewVisible: true })
         {
@@ -1113,10 +1231,13 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             EndPeekNow();
         }
 
-        if (_shelver.BeginWindowPeek(item))
+        var began = _shelver.BeginWindowPeek(item);
+        if (began)
         {
             _peekItem = item;
         }
+
+        TraceHover($"peek-begin ok={began}", item);
     }
 
     private void SchedulePeekDismiss()
@@ -1143,6 +1264,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             return;
         }
 
+        TraceHover("peek-dismiss-tick", item);
         if (_shelver.EndWindowPeek(item) || item.PeekPhase == PeekPhase.Shelved)
         {
             _peekItem = null;
@@ -1155,6 +1277,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _peekDismissTimer.Stop();
         if (_peekItem is { } item)
         {
+            TraceHover("peek-end-now", item);
             _shelver?.EndWindowPeek(item, force: true);
             _peekItem = null;
         }
@@ -1168,6 +1291,14 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         {
             _shelver?.ResetPeekState(item);
             _peekItem = null;
+        }
+    }
+
+    private void AbandonPeekFor(ShelvedWindow item)
+    {
+        if (ReferenceEquals(_peekItem, item))
+        {
+            AbandonPeek();
         }
     }
 
@@ -1224,10 +1355,22 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private void ToggleOrientationMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        ClearHoverPreviewImmediate();
-        _dockOrientation = _dockOrientation == DockOrientation.Horizontal
+        SetOrientation(_dockOrientation == DockOrientation.Horizontal
             ? DockOrientation.Vertical
-            : DockOrientation.Horizontal;
+            : DockOrientation.Horizontal);
+    }
+
+    internal DockOrientation CurrentOrientation => _dockOrientation;
+
+    internal void SetOrientation(DockOrientation orientation)
+    {
+        if (orientation == _dockOrientation)
+        {
+            return;
+        }
+
+        ClearHoverPreviewImmediate();
+        _dockOrientation = orientation;
 
         OnPropertyChanged(nameof(DockStackOrientation));
         OnPropertyChanged(nameof(GripWidth));
@@ -1241,6 +1384,72 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         SaveDockState();
     }
 
+    internal void ResetDockPosition()
+    {
+        ClearHoverPreviewImmediate();
+        _hasCustomDockPosition = false;
+        _anchorX = _anchorY = null;
+        _monitor = MonitorService.GetMonitors().FirstOrDefault(m => m.IsPrimary, _monitor);
+        PositionShelfWindow(animate: false);
+        SaveDockState();
+    }
+
+    // Appearance and timing only. The preview is closed first, so no thumbnail or Peek state is
+    // carried across a layout change; the dock window is resized in place, never recreated.
+    private void ApplySettings()
+    {
+        // A purely visual change (theme, colours, shadow) restyles live, so an open preview and Peek stay up.
+        var s = SettingsService.Current;
+        var layout = (s.IconSize, s.TileSpacing, s.PreviewScale, s.PeekEnabled);
+        if (layout != _appliedLayout)
+        {
+            _appliedLayout = layout;
+            ClearHoverPreviewImmediate();
+        }
+
+        _hoverShowTimer.Interval = TimeSpan.FromMilliseconds(SettingsService.Current.HoverDelayMs);
+        _hoverHideTimer.Interval = TimeSpan.FromMilliseconds(SettingsService.Current.DismissDelayMs);
+        OnPropertyChanged(nameof(IconItemMargin));
+        OnPropertyChanged(nameof(IconListMargin));
+
+        // A live tile-size change leaves the tile row with its old measurement (clipped icons), so mark it
+        // dirty before positioning; PositionShelfWindow lays it out before the window itself is resized.
+        Remeasure(DockSurface);
+        PositionShelfWindow(animate: false);
+    }
+
+    private static void Remeasure(DependencyObject node)
+    {
+        if (node is UIElement element)
+        {
+            element.InvalidateMeasure();
+            element.InvalidateArrange();
+        }
+
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(node); i++)
+        {
+            Remeasure(VisualTreeHelper.GetChild(node, i));
+        }
+    }
+
+    private void SettingsMenuItem_Click(object sender, RoutedEventArgs e) => SettingsWindow.ShowFor(this);
+
+    private void SyncShadow(NativeMethods.RECT dockBoundsPx, bool visible)
+    {
+        if (_windowHandle == IntPtr.Zero)
+        {
+            return;
+        }
+
+        _shadow ??= new ShadowWindow();
+        _shadow.Sync(
+            _windowHandle,
+            dockBoundsPx,
+            _monitor.DpiX / 96.0,
+            SettingsService.Current.CornerRadius,
+            visible ? SettingsService.Current.ShadowIntensity : 0);
+    }
+
     private void HideDockMenuItem_Click(object sender, RoutedEventArgs e)
     {
         SetShelfHidden(true);
@@ -1248,8 +1457,18 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private void RestoreAllMenuItem_Click(object sender, RoutedEventArgs e)
     {
+        RestoreAllShelvedWindows();
+    }
+
+    // Application shutdown, not Restore All: the dock closes (stopping timers, hooks, hotkeys, shadow and
+    // preview), then App.OnExit disposes the coordinator, which restores every window and releases thumbnails.
+    private void ExitMenuItem_Click(object sender, RoutedEventArgs e) => Application.Current.Shutdown();
+
+    private void RestoreAllShelvedWindows()
+    {
+        AbandonPeek();
         ClearHoverPreviewImmediate();
-        _coordinator.RestoreAll();
+        _coordinator.RestoreAllWindows();
         ParkWhenEmpty();
     }
 
@@ -1257,6 +1476,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         if (GetItemFromContextMenu(sender) is { } item)
         {
+            AbandonPeekFor(item);
             ClearHoverPreviewImmediate();
             _shelver?.Restore(item);
         }
@@ -1326,9 +1546,11 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
         if (item is null)
         {
+            TraceHover("show-tick rejected");
             return;
         }
 
+        TraceHover("show-tick", item);
         ShowHoverPreview(item);
     }
 
@@ -1394,8 +1616,10 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         var previewRectDip = PrepareHoverPreviewLayoutDip(item, previewWindow);
         var (leftPx, topPx, widthPx, heightPx) = ToPixelBounds(previewRectDip);
 
-        // Establish the dedicated preview HWND's exact final bounds at opacity=0 before registering
-        // and binding the DWM thumbnail so frame 1 composites at the final destination with zero flash.
+        // Establish the dedicated preview HWND's exact final bounds before registering and binding the DWM
+        // thumbnail so frame 1 composites at the final destination. A preview that is already on screen keeps
+        // its opacity: starting again from 0 makes it blink out whenever the next one beats the dismissal.
+        var startOpacity = previewWindow.IsActivePreviewVisible ? previewWindow.Opacity : 0;
         item.IsThumbnailVisible = true;
         _isPreparingHoverPreview = true;
         _isHoverFadingIn = true;
@@ -1407,7 +1631,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _suppressQueuedThumbnailRefresh = true;
         try
         {
-            previewWindow.ApplyBoundsPx(leftPx, topPx, widthPx, heightPx, opacity: 0);
+            previewWindow.ApplyBoundsPx(leftPx, topPx, widthPx, heightPx, startOpacity);
             _shelver?.PrepareHoverPreview(item, previewWindow.WindowHandle);
             UpdateThumbnailDestination(item);
             _lastHoveredSourceSize = item.LastThumbnailSourceSize;
@@ -1420,6 +1644,12 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
 
         _hoverRefreshTimer.Start();
+        if (_cardElements.TryGetValue(item, out var tile) && tile.ToolTip is System.Windows.Controls.ToolTip tip)
+        {
+            tip.IsOpen = false;
+        }
+
+        TraceHover($"shown thumb={item.ThumbnailHandle != IntPtr.Zero} source={item.LastThumbnailSourceSize.Width}x{item.LastThumbnailSourceSize.Height} update={item.LastDwmUpdateResult}", item);
     }
 
     private void BeginHoverFadeIn(ShelvedWindow item)
@@ -1443,6 +1673,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             return;
         }
 
+        TraceHover("dismiss-begin", item);
         _hoverRefreshTimer.Stop();
         _isHoverFadingIn = false;
         _isHoverFadingOut = true;
@@ -1459,6 +1690,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _isHoverFadingOut = false;
 
         var dismissed = _hoverStateMachine.CompleteDismiss();
+        TraceHover("dismiss-complete", dismissed);
         var target = dismissed ?? _hoveredItem;
         if (target is not null)
         {
@@ -1560,7 +1792,17 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             return;
         }
 
-        // Safety net if a native pointer-leave was missed while Peek is showing the real window.
+        // Windows can drop or badly delay a pointer-leave, which would leave the preview up until the mouse
+        // next moved over Nook. Check the real cursor position and start the normal dismissal.
+        if (_hoverStateMachine.State == HoverPreviewState.PreviewVisible &&
+            !_isContextMenuOpen &&
+            !IsCursorOverHoveredIconOrPreview())
+        {
+            TraceHover("pointer gone without leave", item);
+            ScheduleHoverPreviewHide();
+        }
+
+        // Same safety net while Peek is showing the real window.
         if (_peekItem is not null && _previewWindow.IsCursorOverCard() == false)
         {
             SchedulePeekDismiss();
@@ -1633,8 +1875,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         BeginDismissHoverPreview();
     }
 
-    private void ClearHoverPreviewImmediate()
+    private void ClearHoverPreviewImmediate([System.Runtime.CompilerServices.CallerMemberName] string caller = "")
     {
+        TraceHover($"clear from {caller}");
         _hoverRefreshTimer.Stop();
         StopHoverFadeLoop();
         _isHoverFadingIn = false;
@@ -1764,7 +2007,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         var scrollMaxMainDip = Math.Max(
             DockLayoutGeometry.IconSizeDip,
             (_dockOrientation == DockOrientation.Horizontal ? dockWidthDip : dockHeightDip)
-            - (DockLayoutGeometry.DockPaddingDip * 2)
+            - (DockLayoutGeometry.DockPaddingDip * 2) - 2
             - DockLayoutGeometry.GripThicknessDip
             - DockLayoutGeometry.GripGapDip);
         if (_dockOrientation == DockOrientation.Horizontal)
@@ -1830,6 +2073,12 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         var heightPx = Math.Max(1, ScaleDipToPixel(heightDip, _monitor.DpiY));
         var targetBoundsPx = new NativeMethods.RECT(leftPx, topPx, leftPx + widthPx, topPx + heightPx);
 
+        // The shadow depends on settings as well as bounds, so refresh it even when nothing moved.
+        if (_hasAppliedWindowBounds && _lastAppliedBoundsPx.Equals(targetBoundsPx))
+        {
+            SyncShadow(targetBoundsPx, targetOpacity > 0.5);
+        }
+
         if (!animate &&
             _hasAppliedWindowBounds &&
             _lastAppliedBoundsPx.Equals(targetBoundsPx) &&
@@ -1851,6 +2100,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
             if (_windowHandle != IntPtr.Zero)
             {
+                // Lay out the new content first: resizing the HWND paints whatever the visual tree holds now.
+                UpdateLayout();
+
                 // Apply move + size in one atomic SetWindowPos call instead of 4 separate WPF Left/Top/Width/Height updates.
                 NativeMethods.SetWindowPos(
                     _windowHandle,
@@ -1872,6 +2124,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             _lastAppliedBoundsPx = targetBoundsPx;
             _lastAppliedOpacity = targetOpacity;
             _hasAppliedWindowBounds = true;
+            SyncShadow(targetBoundsPx, targetOpacity > 0.5);
             return;
         }
 
@@ -1887,6 +2140,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _lastAppliedBoundsPx = targetBoundsPx;
         _lastAppliedOpacity = targetOpacity;
         _hasAppliedWindowBounds = true;
+        SyncShadow(targetBoundsPx, targetOpacity > 0.5);
 
         var durationMs = targetOpacity > 0.5 ? DockFadeInMs : DockFadeOutMs;
         AnimateDouble(this, UIElement.OpacityProperty, targetOpacity, durationMs, () =>
@@ -1994,12 +2248,26 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             return DockLayoutGeometry.ComputeDefaultOriginPx(_monitor, dockWidthPx, dockHeightPx, bottomMarginPx);
         }
 
+        // State saved before anchors existed: derive them from the saved position once.
+        if (_anchorX is null || _anchorY is null)
+        {
+            (_dockLeftPx, _dockTopPx) = DockLayoutGeometry.ClampOriginToWorkArea(
+                _dockLeftPx, _dockTopPx, dockWidthPx, dockHeightPx, _monitor.WorkArea);
+            CaptureDockAnchor(dockWidthPx, dockHeightPx);
+        }
+
         return DockLayoutGeometry.ClampOriginToWorkArea(
-            _dockLeftPx,
-            _dockTopPx,
+            _anchorX!.Resolve(dockWidthPx, _monitor.WorkArea.Left, _monitor.WorkArea.Right),
+            _anchorY!.Resolve(dockHeightPx, _monitor.WorkArea.Top, _monitor.WorkArea.Bottom),
             dockWidthPx,
             dockHeightPx,
             _monitor.WorkArea);
+    }
+
+    private void CaptureDockAnchor(int dockWidthPx, int dockHeightPx)
+    {
+        _anchorX = AxisAnchor.Capture(_dockLeftPx, dockWidthPx, _monitor.WorkArea.Left, _monitor.WorkArea.Right);
+        _anchorY = AxisAnchor.Capture(_dockTopPx, dockHeightPx, _monitor.WorkArea.Top, _monitor.WorkArea.Bottom);
     }
 
     private void LoadPersistedDockState()
@@ -2014,6 +2282,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _hasCustomDockPosition = saved.HasCustomPosition;
         _dockLeftPx = saved.LeftPx;
         _dockTopPx = saved.TopPx;
+        _anchorX = saved.AnchorX;
+        _anchorY = saved.AnchorY;
 
         var monitors = MonitorService.GetMonitors();
         if (monitors.Count == 0)
@@ -2021,11 +2291,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             return;
         }
 
-        var match = monitors.FirstOrDefault(m =>
-            string.Equals(m.Key, saved.MonitorKey, StringComparison.Ordinal));
-        _monitor = match.Key is not null
-            ? match
-            : DockLayoutGeometry.ResolveMonitorForPoint(saved.LeftPx, saved.TopPx, monitors, _monitor);
+        _monitor = MonitorGeometry.FindByKey(saved.MonitorKey, monitors)
+            ?? DockLayoutGeometry.ResolveMonitorForPoint(saved.LeftPx, saved.TopPx, monitors, _monitor);
     }
 
     private void SaveDockState()
@@ -2035,7 +2302,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             _dockLeftPx,
             _dockTopPx,
             _dockOrientation,
-            _hasCustomDockPosition));
+            _hasCustomDockPosition,
+            _anchorX,
+            _anchorY));
     }
 
     // DWM thumbnail positioning
@@ -2253,18 +2522,6 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         {
             AnimateColor(backgroundBrush, SolidColorBrush.ColorProperty, IconTileDefaultBgColor, 520);
         });
-    }
-
-    private static void AnimateIconScale(FrameworkElement card, double scale, int durationMs)
-    {
-        if (card.RenderTransform is not ScaleTransform scaleTransform || scaleTransform.IsFrozen)
-        {
-            scaleTransform = new ScaleTransform(1, 1);
-            card.RenderTransform = scaleTransform;
-        }
-
-        AnimateDouble(scaleTransform, ScaleTransform.ScaleXProperty, scale, durationMs);
-        AnimateDouble(scaleTransform, ScaleTransform.ScaleYProperty, scale, durationMs);
     }
 
     private static void AnimateDouble(

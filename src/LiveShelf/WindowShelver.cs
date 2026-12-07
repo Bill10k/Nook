@@ -325,7 +325,7 @@ internal sealed class WindowShelver
                 // Some DPI-rescaling or Electron windows rescale/clamp coordinates when moved just past
                 // a monitor edge (e.g. X/1.25 falling back onto a display). Retry once well outside
                 // the virtual desktop before declaring parking failed.
-                if (hasActualRect && MonitorGeometry.HasVisibleMonitorOverlap(actualRect, monitors))
+                if (IsOnAnyMonitor(item.SourceHwnd))
                 {
                     var farMarginPx = Math.Max(1920, virtualScreen.Width);
                     log.Add(
@@ -334,7 +334,7 @@ internal sealed class WindowShelver
                     hasActualRect = NativeMethods.GetWindowRect(item.SourceHwnd, out actualRect);
                 }
 
-                if (hasActualRect && MonitorGeometry.HasVisibleMonitorOverlap(actualRect, monitors))
+                if (IsOnAnyMonitor(item.SourceHwnd))
                 {
                     var actualPlacement = NativeMethods.WINDOWPLACEMENT.Create();
                     NativeMethods.GetWindowPlacement(item.SourceHwnd, ref actualPlacement);
@@ -467,8 +467,7 @@ internal sealed class WindowShelver
         // offscreen. Trust the real position, not the bookkeeping.
         if (item.PeekPhase != PeekPhase.Shelved &&
             NativeMethods.IsWindow(item.SourceHwnd) &&
-            NativeMethods.GetWindowRect(item.SourceHwnd, out var currentRect) &&
-            !MonitorGeometry.HasVisibleMonitorOverlap(currentRect, MonitorService.GetMonitors()))
+            !IsOnAnyMonitor(item.SourceHwnd))
         {
             item.PeekPhase = PeekPhase.Shelved;
         }
@@ -561,16 +560,48 @@ internal sealed class WindowShelver
         // via SetWindowPlacement is clamped back onto the desktop (visible), and neither is needed for a
         // transient preview. Permanent restore still applies OriginalPlacement (real maximize).
         var rect = GetSafeRestoreRect(item);
-        if (!NativeMethods.SetWindowPos(
-                item.SourceHwnd,
-                NativeMethods.HWND_TOP,
-                rect.Left,
-                rect.Top,
-                rect.Width,
-                rect.Height,
-                NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER | NativeMethods.SWP_SHOWWINDOW))
+        var deviceName = item.OriginalMonitorKey.Split(':')[0];
+        var virtualMonitor = MonitorService.GetMonitors()
+            .FirstOrDefault(m => m.Key.Split(':')[0] == deviceName);
+        var previousContext = NativeMethods.SetThreadDpiAwarenessContext(
+            NativeMethods.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        try
         {
-            NativeMethods.ThrowLastWin32Error("SetWindowPos");
+            var physicalMonitor = MonitorService.GetMonitors()
+                .FirstOrDefault(m => m.Key.Split(':')[0] == deviceName);
+            if (virtualMonitor.Key is not null && physicalMonitor.Key is not null)
+            {
+                rect = MonitorGeometry.MapBetweenMonitorSpaces(rect, virtualMonitor.Bounds, physicalMonitor.Bounds);
+            }
+
+            const int flags = NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER | NativeMethods.SWP_SHOWWINDOW;
+            if (!NativeMethods.SetWindowPos(item.SourceHwnd, NativeMethods.HWND_TOP, rect.Left, rect.Top, rect.Width, rect.Height, flags))
+            {
+                NativeMethods.ThrowLastWin32Error("SetWindowPos");
+            }
+
+            // Crossing a DPI boundary makes the target app rescale itself after the move. A second,
+            // same-DPI placement makes the requested size stick.
+            if (NativeMethods.GetWindowRect(item.SourceHwnd, out var actual) &&
+                (actual.Left != rect.Left || actual.Top != rect.Top || actual.Width != rect.Width || actual.Height != rect.Height))
+            {
+                NativeMethods.SetWindowPos(item.SourceHwnd, NativeMethods.HWND_TOP, rect.Left, rect.Top, rect.Width, rect.Height, flags);
+            }
+        }
+        finally
+        {
+            if (previousContext != IntPtr.Zero)
+            {
+                NativeMethods.SetThreadDpiAwarenessContext(previousContext);
+            }
+        }
+
+        // Without this only the window that still holds focus (the last one shelved) appears; every other
+        // one is revealed behind whatever the user is working in.
+        if (!NativeMethods.RaiseWithoutActivating(item.SourceHwnd))
+        {
+            Trace.WriteLine(
+                $"LiveShelf peek raise failed card={item.Id} hwnd=0x{item.SourceHwnd.ToInt64():X} win32={System.Runtime.InteropServices.Marshal.GetLastWin32Error()}");
         }
 
         // Defensive: if the OS activated the peeked window anyway, hand focus straight back.
@@ -620,7 +651,7 @@ internal sealed class WindowShelver
         }
 
         if (!NativeMethods.GetWindowRect(item.SourceHwnd, out var actual) ||
-            MonitorGeometry.HasVisibleMonitorOverlap(actual, monitors))
+            IsOnAnyMonitor(item.SourceHwnd))
         {
             Trace.WriteLine(
                 $"LiveShelf peek hide beside-home park not verified card={item.Id} requested={ShelvingAttemptLog.FormatRect(rect)} actual={ShelvingAttemptLog.FormatRect(actual)}");
@@ -629,6 +660,25 @@ internal sealed class WindowShelver
 
         item.ParkedBounds = rect;
         return true;
+    }
+
+    // Judged in real pixels: Nook's DPI-virtualized view misreports positions beside a scaled monitor.
+    private static bool IsOnAnyMonitor(IntPtr hwnd)
+    {
+        var previousContext = NativeMethods.SetThreadDpiAwarenessContext(
+            NativeMethods.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        try
+        {
+            return NativeMethods.GetWindowRect(hwnd, out var rect) &&
+                   MonitorGeometry.HasVisibleMonitorOverlap(rect, MonitorService.GetMonitors());
+        }
+        finally
+        {
+            if (previousContext != IntPtr.Zero)
+            {
+                NativeMethods.SetThreadDpiAwarenessContext(previousContext);
+            }
+        }
     }
 
     // Same park + overlap verification (with far-margin retry) that shelving uses, without throwing.
@@ -644,14 +694,13 @@ internal sealed class WindowShelver
             }
 
             item.ParkedBounds = ParkSourceWindow(item);
-            if (NativeMethods.GetWindowRect(item.SourceHwnd, out var actual) &&
-                MonitorGeometry.HasVisibleMonitorOverlap(actual, monitors))
+            if (IsOnAnyMonitor(item.SourceHwnd))
             {
                 var farMarginPx = Math.Max(1920, NativeMethods.GetVirtualScreenRect().Width);
                 item.ParkedBounds = ParkSourceWindow(item, extraMarginPx: farMarginPx);
-                if (NativeMethods.GetWindowRect(item.SourceHwnd, out actual) &&
-                    MonitorGeometry.HasVisibleMonitorOverlap(actual, monitors))
+                if (IsOnAnyMonitor(item.SourceHwnd))
                 {
+                    NativeMethods.GetWindowRect(item.SourceHwnd, out var actual);
                     error = $"window remained visible after parking (actual={ShelvingAttemptLog.FormatRect(actual)})";
                     return false;
                 }
@@ -744,6 +793,31 @@ internal sealed class WindowShelver
         }
 
         _ = _mediaSessionService.TogglePlayPauseAsync(item.MediaSessionId);
+    }
+
+    // User-triggered "restore everything": Nook keeps running, so nothing is torn down.
+    // RestoreAll() below is the shutdown path and permanently disables this shelver.
+    public void RestoreAllWindows()
+    {
+        if (_isRestoringAll)
+        {
+            return;
+        }
+
+        var failure = string.Empty;
+        foreach (var item in _items.ToArray())
+        {
+            try
+            {
+                RestoreForShutdown(item);
+            }
+            catch (Exception ex)
+            {
+                failure = ex.Message;
+            }
+        }
+
+        StatusChanged?.Invoke(this, failure.Length == 0 ? "Restored shelved windows" : $"Restore failed: {failure}");
     }
 
     public void RestoreAll()
@@ -1196,50 +1270,72 @@ internal sealed class WindowShelver
     {
         return SourceWindowPolicyRules.RequiresSourceSizePreservation(item.SourceWindowPolicy)
             ? ParkLivePreviewSourceWindow(item, allowLivePreviewMoveToOriginal, extraMarginPx)
-            : ParkNormalSourceWindow(item.SourceHwnd, item.OriginalSourceRect, item.MonitorBounds, extraMarginPx);
+            : ParkNormalSourceWindow(item.SourceHwnd, item.OriginalSourceRect, extraMarginPx);
     }
 
     private static NativeMethods.RECT ParkNormalSourceWindow(
         IntPtr sourceHwnd,
         NativeMethods.RECT currentRect,
-        NativeMethods.RECT monitorBounds,
         int marginPx = 96)
     {
-        var parkedRect = GetParkedSourceRect(currentRect, monitorBounds, marginPx);
-
-        var placement = NativeMethods.WINDOWPLACEMENT.Create();
-        if (NativeMethods.GetWindowPlacement(sourceHwnd, ref placement) &&
-            (placement.ShowCmd == NativeMethods.SW_SHOWMAXIMIZED ||
-             placement.ShowCmd == NativeMethods.SW_SHOWMINIMIZED))
+        // Work in real (physical) pixels. In Nook's own DPI-virtualized space a point past a monitor with
+        // different scaling is converted wrongly: the window lands visibly on screen and needs a retry.
+        var deviceName = MonitorGeometry.FindBestMonitor(currentRect, MonitorService.GetMonitors())!.Value.Key.Split(':')[0];
+        var virtualHome = MonitorService.GetMonitors().First(m => m.Key.Split(':')[0] == deviceName);
+        var previousContext = NativeMethods.SetThreadDpiAwarenessContext(
+            NativeMethods.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        try
         {
-            // Restore directly at the offscreen parking rect so maximized/minimized windows never flash onscreen.
-            placement.NormalPosition = parkedRect;
-            placement.ShowCmd = NativeMethods.SW_SHOWNOACTIVATE;
-            NativeMethods.SetWindowPlacement(sourceHwnd, ref placement);
+            var monitors = MonitorService.GetMonitors();
+            var home = monitors.First(m => m.Key.Split(':')[0] == deviceName);
+            var physicalRect = MonitorGeometry.MapBetweenMonitorSpaces(currentRect, virtualHome.Bounds, home.Bounds);
+            var virtualScreen = NativeMethods.GetVirtualScreenRect();
+
+            // First choice keeps the window nearest its own monitor, so the app never has to rescale.
+            var sameDpi = marginPx == 96
+                ? MonitorGeometry.GetSameDpiParkingRect(physicalRect, home.Bounds, virtualScreen, monitors)
+                : null;
+            var parkedRect = sameDpi ?? MonitorGeometry.GetOffscreenParkingRect(
+                physicalRect, home.WorkArea, virtualScreen, monitors, marginPx);
+
+            var placement = NativeMethods.WINDOWPLACEMENT.Create();
+            if (NativeMethods.GetWindowPlacement(sourceHwnd, ref placement) &&
+                (placement.ShowCmd == NativeMethods.SW_SHOWMAXIMIZED ||
+                 placement.ShowCmd == NativeMethods.SW_SHOWMINIMIZED))
+            {
+                // Windows pulls an offscreen restore rectangle back onto the primary monitor, so a maximized
+                // window is un-maximized exactly where it already is (no jump, no rescale) and moved away below.
+                // A minimized window is restored straight to the parking rect.
+                placement.NormalPosition =
+                    placement.ShowCmd == NativeMethods.SW_SHOWMAXIMIZED &&
+                    NativeMethods.GetWindowRect(sourceHwnd, out var maximizedRect)
+                        ? maximizedRect
+                        : parkedRect;
+                placement.ShowCmd = NativeMethods.SW_SHOWNOACTIVATE;
+                NativeMethods.SetWindowPlacement(sourceHwnd, ref placement);
+            }
+
+            if (!NativeMethods.SetWindowPos(
+                    sourceHwnd,
+                    NativeMethods.HWND_BOTTOM,
+                    parkedRect.Left,
+                    parkedRect.Top,
+                    parkedRect.Width,
+                    parkedRect.Height,
+                    SourceWindowPolicyRules.GetNormalParkFlags()))
+            {
+                NativeMethods.ThrowLastWin32Error("SetWindowPos");
+            }
+
+            return parkedRect;
         }
-
-        NativeMethods.SetWindowPos(
-            sourceHwnd,
-            NativeMethods.HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE);
-
-        if (!NativeMethods.SetWindowPos(
-                sourceHwnd,
-                NativeMethods.HWND_BOTTOM,
-                parkedRect.Left,
-                parkedRect.Top,
-                parkedRect.Width,
-                parkedRect.Height,
-                SourceWindowPolicyRules.GetNormalParkFlags()))
+        finally
         {
-            NativeMethods.ThrowLastWin32Error("SetWindowPos");
+            if (previousContext != IntPtr.Zero)
+            {
+                NativeMethods.SetThreadDpiAwarenessContext(previousContext);
+            }
         }
-
-        return parkedRect;
     }
 
     private static NativeMethods.RECT ParkLivePreviewSourceWindow(
@@ -1424,11 +1520,12 @@ internal sealed class WindowShelver
     private static NativeMethods.RECT GetSafeMonitorRect(NativeMethods.RECT rect, string monitorKey)
     {
         var monitors = MonitorService.GetMonitors();
-        var monitor = monitors.FirstOrDefault(candidate =>
-            string.Equals(candidate.Key, monitorKey, StringComparison.Ordinal));
-        if (monitor.Key is null)
+        var found = MonitorGeometry.FindByKey(monitorKey, monitors);
+        var monitor = found ?? monitors.FirstOrDefault(candidate => candidate.IsPrimary, monitors.FirstOrDefault());
+        // Same screen at another scale or resolution: keep the window's relative place on it.
+        if (found is not null && MonitorGeometry.TryGetKeyBounds(monitorKey, out var boundsThen))
         {
-            monitor = monitors.FirstOrDefault(candidate => candidate.IsPrimary, monitors.FirstOrDefault());
+            rect = MonitorGeometry.MapBetweenMonitorSpaces(rect, boundsThen, monitor.Bounds);
         }
 
         if (monitor.Key is null || rect.Width <= 0 || rect.Height <= 0)
@@ -1570,14 +1667,20 @@ internal sealed class WindowShelver
             {
                 if (!NativeMethods.IsWindow(item.SourceHwnd))
                 {
+                    // A destroyed HWND never comes back (an app that recreates its window gets a new,
+                    // unshelved one). First sighting marks the card; still gone on a later tick drops it.
                     item.PeekPhase = PeekPhase.Shelved;
                     if (item.IsSourceAlive)
                     {
                         item.IsSourceAlive = false;
                         SetBadgeAndAlert(item, ShelfBadgeKind.Closed);
+                        UnregisterThumbnail(item);
+                    }
+                    else
+                    {
+                        Remove(item, restoreIfAlive: false);
                     }
 
-                    UnregisterThumbnail(item);
                     continue;
                 }
 

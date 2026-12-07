@@ -14,16 +14,62 @@ internal sealed record DockSavedState(
     int LeftPx,
     int TopPx,
     DockOrientation Orientation,
-    bool HasCustomPosition);
+    bool HasCustomPosition,
+    AxisAnchor? AnchorX = null,
+    AxisAnchor? AnchorY = null);
+
+internal enum DockEdge
+{
+    Near,
+    Center,
+    Far
+}
+
+// Where the user put the dock along one axis: an edge (or the middle) plus the distance from it.
+// Only dragging changes it, so a dock that resizes keeps its edge and returns exactly when it shrinks.
+internal sealed record AxisAnchor(DockEdge Edge, int OffsetPx)
+{
+    private const int CenterTolerancePx = 24;
+
+    internal static AxisAnchor Capture(int position, int size, int start, int end)
+    {
+        var nearGap = position - start;
+        var farGap = end - (position + size);
+        if (Math.Abs(nearGap - farGap) <= CenterTolerancePx)
+        {
+            return new(DockEdge.Center, position - Centered(size, start, end));
+        }
+
+        return nearGap < farGap ? new(DockEdge.Near, nearGap) : new(DockEdge.Far, farGap);
+    }
+
+    internal int Resolve(int size, int start, int end) => Edge switch
+    {
+        DockEdge.Near => start + OffsetPx,
+        DockEdge.Far => end - size - OffsetPx,
+        _ => Centered(size, start, end) + OffsetPx
+    };
+
+    private static int Centered(int size, int start, int end) => start + ((end - start - size) / 2);
+}
 
 internal static class DockLayoutGeometry
 {
-    internal const double IconSizeDip = 48;
-    internal const double IconSpacingDip = 6;
+    // Tile metrics follow the user's settings; the defaults match NookSettings.
+    internal static double IconSizeDip { get; private set; } = 56; // tile, not the icon inside it
+    internal static double IconSpacingDip { get; private set; } = 8;
     internal const double DockPaddingDip = 8;
     internal const double GripThicknessDip = 4;
     internal const double GripGapDip = 4;
-    internal const double DockCrossAxisDip = 64;
+    internal static double DockCrossAxisDip => IconSizeDip + (DockPaddingDip * 2) + 2; // 2 = border
+
+    internal static double TileSizeFor(double iconSizeDip) => iconSizeDip + 16;
+
+    internal static void SetTileMetrics(double iconSizeDip, double spacingDip)
+    {
+        IconSizeDip = TileSizeFor(iconSizeDip);
+        IconSpacingDip = spacingDip;
+    }
     internal const double DefaultBottomMarginDip = 16;
 
     internal static (double WidthDip, double HeightDip) ComputeDockSizeDip(
@@ -33,7 +79,7 @@ internal static class DockLayoutGeometry
         double maxHeightDip)
     {
         var count = Math.Max(1, itemCount);
-        var mainAxis = (DockPaddingDip * 2) +
+        var mainAxis = (DockPaddingDip * 2) + 2 + // 2 = border
                        GripThicknessDip +
                        GripGapDip +
                        (count * IconSizeDip) +

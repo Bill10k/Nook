@@ -331,6 +331,11 @@ public sealed class ShelvedWindow : INotifyPropertyChanged
         _ => BadgeBrush
     };
 
+    // A tile is "active" only while its source window is alive and reporting real activity
+    // (agent working, media playing, needs input, ...). Idle shelved apps stay neutral.
+    public bool IsActive => IsSourceAlive &&
+        BadgeKind is not (ShelfBadgeKind.None or ShelfBadgeKind.Closed or ShelfBadgeKind.Paused);
+
     public Visibility BadgeDotVisibility => BadgeKind is not ShelfBadgeKind.None || !IsSourceAlive
         ? Visibility.Visible
         : Visibility.Collapsed;
@@ -349,6 +354,7 @@ public sealed class ShelvedWindow : INotifyPropertyChanged
 
             _badgeKind = value;
             OnPropertyChanged(nameof(BadgeKind));
+            OnPropertyChanged(nameof(IsActive));
             OnPropertyChanged(nameof(BadgeDotBrush));
             OnPropertyChanged(nameof(BadgeDotVisibility));
         }
@@ -467,6 +473,7 @@ public sealed class ShelvedWindow : INotifyPropertyChanged
             OnPropertyChanged(nameof(IsSourceAlive));
             OnPropertyChanged(nameof(StatusBrush));
             OnPropertyChanged(nameof(ClosedOverlayVisibility));
+            OnPropertyChanged(nameof(IsActive));
             OnPropertyChanged(nameof(BadgeDotBrush));
             OnPropertyChanged(nameof(BadgeDotVisibility));
         }

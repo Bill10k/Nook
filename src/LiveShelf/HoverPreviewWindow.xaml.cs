@@ -19,6 +19,7 @@ public partial class HoverPreviewWindow : Window
     private bool _isActivePreviewVisible;
     private NativeMethods.RECT _lastBoundsPx;
     private bool _hasAppliedBounds;
+    private ShadowWindow? _shadow;
 
     internal HoverPreviewWindow()
     {
@@ -107,7 +108,25 @@ public partial class HoverPreviewWindow : Window
             _hasAppliedBounds = true;
         }
 
+        _shadow ??= new ShadowWindow { Opacity = Opacity };
+        _shadow.Sync(
+            _windowHandle,
+            targetBounds,
+            VisualTreeHelper.GetDpi(this).DpiScaleX,
+            SettingsService.Current.CornerRadius,
+            SettingsService.Current.ShadowIntensity);
+
         UpdateLayout();
+    }
+
+    // The shadow fades with its card, instead of standing around an invisible one.
+    protected override void OnPropertyChanged(DependencyPropertyChangedEventArgs e)
+    {
+        base.OnPropertyChanged(e);
+        if (e.Property == OpacityProperty && _shadow is not null)
+        {
+            _shadow.Opacity = Opacity;
+        }
     }
 
     internal void HideOffscreen(int hiddenLeftPx, int hiddenTopPx)
@@ -117,6 +136,7 @@ public partial class HoverPreviewWindow : Window
         BeginAnimation(UIElement.OpacityProperty, null);
         Opacity = 0;
         HoverPreviewCard.DataContext = null;
+        _shadow?.Hide();
 
         if (_windowHandle != IntPtr.Zero)
         {
@@ -246,6 +266,7 @@ public partial class HoverPreviewWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         _source?.RemoveHook(WndProc);
+        _shadow?.Close();
         base.OnClosed(e);
     }
 

@@ -16,6 +16,7 @@ public partial class App : Application
         TaskScheduler.UnobservedTaskException += TaskScheduler_UnobservedTaskException;
 
         ShelvedWindowRegistry.RestoreRegisteredWindows();
+        SettingsService.Initialize();
         _coordinator = new MultiMonitorShelfManager();
         _coordinator.Start();
     }

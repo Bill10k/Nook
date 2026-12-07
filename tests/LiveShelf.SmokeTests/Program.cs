@@ -764,6 +764,10 @@ TestShelvingSafetyAndIntegrity();
 Console.WriteLine("\n=== Window Peek State Tests ===");
 TestWindowPeekRules();
 TestSameDpiParkingRect();
+TestSettingsPersistence();
+TestThemeApplication();
+TestRaiseWithoutActivating();
+TestDockAnchors();
 
 if (failures.Count > 0)
 {
@@ -1343,4 +1347,177 @@ void TestShelvingSafetyAndIntegrity()
         !MonitorGeometry.HasVisibleMonitorOverlap(new NativeMethods.RECT(2016, 100, 2816, 700), [m1]));
 
     Console.WriteLine("Shelving safety, integrity, and overlap verification tests passed.");
+}
+
+static void Check(bool condition, string message)
+{
+    if (!condition)
+    {
+        throw new InvalidOperationException(message);
+    }
+}
+
+static void TestSettingsPersistence()
+{
+    Console.WriteLine("=== Settings Persistence Tests ===");
+    var directory = Path.Combine(Path.GetTempPath(), "nook-settings-test-" + Guid.NewGuid().ToString("N"));
+    var path = Path.Combine(directory, "settings.json");
+    try
+    {
+        Check(NookSettingsStore.Load(path) == new NookSettings(), "Missing file must load defaults.");
+
+        var custom = new NookSettings
+        {
+            Theme = DockThemeKind.TransparentGlass,
+            DockOpacity = 0.7,
+            IconSize = 32,
+            ShowBorder = false,
+            PeekEnabled = false,
+            HoverDelayMs = 600
+        };
+        Check(NookSettingsStore.Save(custom, path), "Save must succeed.");
+        Check(NookSettingsStore.Load(path) == custom, "Settings must survive a save/load round trip.");
+
+        File.WriteAllText(path, "{ \"IconSize\": 9000, \"HoverDelayMs\": -5, \"DockOpacity\": 0 }");
+        var clamped = NookSettingsStore.Load(path);
+        Check(clamped.IconSize == 56 && clamped.HoverDelayMs == 200 && clamped.DockOpacity == 0.4, "Out-of-range values must be clamped.");
+        Check(clamped.PeekEnabled && clamped.DismissDelayMs == 250, "Absent values must keep defaults.");
+
+        File.WriteAllText(path, "not json");
+        Check(NookSettingsStore.Load(path) == new NookSettings(), "Corrupt file must load defaults.");
+        Check((new NookSettings { DockOpacity = double.NaN }).Sanitized().DockOpacity == 1.0, "NaN must fall back to the default.");
+    }
+    finally
+    {
+        if (Directory.Exists(directory))
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    Console.WriteLine("Settings persistence tests passed.");
+}
+
+static void TestThemeApplication()
+{
+    Console.WriteLine("=== Theme Application Tests ===");
+    var resources = new System.Windows.ResourceDictionary();
+    DockTheme.Apply(resources, new NookSettings());
+    var obsidian = ((System.Windows.Media.LinearGradientBrush)resources["DockBackgroundBrush"]).GradientStops[0].Color.A;
+    Check((double)resources["TileSize"] == 56 && (double)resources["IconImageSize"] == 40, "Default tile metrics.");
+
+    DockTheme.Apply(resources, new NookSettings { Theme = DockThemeKind.TransparentGlass, ShowBorder = false, AccentIntensity = 0, IconSize = 32 });
+    var glass = ((System.Windows.Media.LinearGradientBrush)resources["DockBackgroundBrush"]).GradientStops[0].Color.A;
+    Check(glass < obsidian, "Glass must be more transparent than obsidian.");
+    Check(((System.Windows.Thickness)resources["DockBorderThickness"]).Left == 0, "Hidden border.");
+    Check(((System.Windows.Media.SolidColorBrush)resources["IndicatorActiveBrush"]).Color.A == 0, "Zero accent intensity.");
+    Check((double)resources["TileSize"] == 48, "Tile follows icon size.");
+
+    DockLayoutGeometry.SetTileMetrics(32, 4);
+    var (width, height) = DockLayoutGeometry.ComputeDockSizeDip(2, DockOrientation.Horizontal, 1000, 1000);
+    Check(height == 66 && width == 16 + 2 + 4 + 4 + (2 * 48) + 4, "Dock size follows tile metrics.");
+    DockLayoutGeometry.SetTileMetrics(40, 8);
+
+    Console.WriteLine("Theme application tests passed.");
+}
+
+static void TestDockAnchors()
+{
+    // Work area 0..1920, a dock flush with the far edge: grows inward, then returns exactly.
+    var far = AxisAnchor.Capture(1820, 100, 0, 1920);
+    Check(far.Edge == DockEdge.Far && far.Resolve(300, 0, 1920) == 1620, "a far-edge dock grows inward");
+    Check(far.Resolve(100, 0, 1920) == 1820, "a far-edge dock returns after shrinking");
+
+    var near = AxisAnchor.Capture(14, 100, 0, 1920);
+    Check(near.Edge == DockEdge.Near && near.Resolve(400, 0, 1920) == 14, "a near-edge gap is kept");
+
+    var middle = AxisAnchor.Capture(915, 100, 0, 1920);
+    Check(middle.Edge == DockEdge.Center && middle.Resolve(100, 0, 1920) == 915, "capture never moves the dock");
+    Check(middle.Resolve(200, 0, 1920) == 865, "a centred dock grows evenly");
+
+    // The same anchor on a monitor whose work area starts at x=2400.
+    Check(far.Resolve(100, 2400, 4100) == 4000, "anchors are relative to the monitor");
+
+    var state = new DockSavedState("m", 1, 2, DockOrientation.Vertical, true, far, near);
+    var json = System.Text.Json.JsonSerializer.Serialize(state);
+    Check(System.Text.Json.JsonSerializer.Deserialize<DockSavedState>(json) == state, "anchors survive a restart");
+    var old = System.Text.Json.JsonSerializer.Deserialize<DockSavedState>(
+        "{\"MonitorKey\":\"m\",\"LeftPx\":1,\"TopPx\":2,\"Orientation\":0,\"HasCustomPosition\":true}");
+    Check(old is { AnchorX: null, AnchorY: null }, "state saved before anchors still loads");
+    var scaled = new DisplayMonitor(new IntPtr(2), @"\\.\DISPLAY2", new NativeMethods.RECT(1920, 0, 3280, 768),
+        new NativeMethods.RECT(1920, 0, 3280, 768), false, 120, 120, @"\\.\DISPLAY2:1920,0,3280,768:0:120x120");
+    var before = @"\\.\DISPLAY2:2400,0,4100,960:0:96x96";
+    Check(MonitorGeometry.FindByKey(before, [scaled]) == scaled, "a rescaled monitor is still found");
+    Check(MonitorGeometry.FindByKey(@"\\.\DISPLAY9:0,0,1,1:0:96x96", [scaled]) is null, "a missing monitor is not");
+    Check(MonitorGeometry.TryGetKeyBounds(before, out var then) &&
+          MonitorGeometry.MapBetweenMonitorSpaces(new NativeMethods.RECT(2550, 50, 3550, 750), then, scaled.Bounds)
+              is { Left: 2040, Top: 40, Right: 2840, Bottom: 600 }, "a window keeps its place on a rescaled monitor");
+    Console.WriteLine("Dock anchor tests passed.");
+}
+static void TestRaiseWithoutActivating()
+{
+    Console.WriteLine("=== Peek Z-Order Tests ===");
+    Exception? failure = null;
+    var thread = new Thread(() =>
+    {
+        try
+        {
+            System.Windows.Window Make()
+            {
+                var window = new System.Windows.Window { Left = -20000, Top = -20000, Width = 200, Height = 100, ShowActivated = false, ShowInTaskbar = false };
+                window.Show();
+                return window;
+            }
+
+            static bool IsAbove(IntPtr upper, IntPtr lower)
+            {
+                for (var h = NativeMethods.GetWindow(upper, 2 /* GW_HWNDNEXT */); h != IntPtr.Zero; h = NativeMethods.GetWindow(h, 2))
+                {
+                    if (h == lower)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            static bool IsTopmost(IntPtr h) => (NativeMethods.GetWindowLong(h, -20) & 0x8) != 0;
+
+            var first = Make();
+            var second = Make();
+            var a = new System.Windows.Interop.WindowInteropHelper(first).Handle;
+            var b = new System.Windows.Interop.WindowInteropHelper(second).Handle;
+
+            Check(NativeMethods.RaiseWithoutActivating(a) && IsAbove(a, b), "Raised window must be above the other.");
+            Check(NativeMethods.RaiseWithoutActivating(b) && IsAbove(b, a), "Raising the other must swap the order.");
+            Check(!IsTopmost(a) && !IsTopmost(b), "Raising must not leave a window topmost.");
+
+            first.Topmost = true;
+            Check(NativeMethods.RaiseWithoutActivating(a) && IsTopmost(a), "An already-topmost window must stay topmost.");
+
+            // Nook's own topmost windows must stay above a window being raised.
+            var dock = Make();
+            dock.Topmost = true;
+            var d = new System.Windows.Interop.WindowInteropHelper(dock).Handle;
+            Check(NativeMethods.RaiseWithoutActivating(b) && IsAbove(d, b) && !IsTopmost(b), "A raised window must stay under Nook's topmost windows.");
+            dock.Close();
+
+            first.Close();
+            second.Close();
+        }
+        catch (Exception ex)
+        {
+            failure = ex;
+        }
+    });
+    thread.SetApartmentState(ApartmentState.STA);
+    thread.Start();
+    thread.Join();
+    if (failure is not null)
+    {
+        throw failure;
+    }
+
+    Console.WriteLine("Peek z-order tests passed.");
 }

@@ -49,6 +49,10 @@
              Link="HoverPreviewController.cs" />
     <Compile Include="..\..\src\LiveShelf\WindowPeek.cs"
              Link="WindowPeek.cs" />
+    <Compile Include="..\..\src\LiveShelf\NookSettings.cs"
+             Link="NookSettings.cs" />
+    <Compile Include="..\..\src\LiveShelf\DockTheme.cs"
+             Link="DockTheme.cs" />
     <Compile Include="..\..\src\LiveShelf\CrashLogger.cs"
              Link="CrashLogger.cs" />
   </ItemGroup>

@@ -132,6 +132,16 @@ internal static class NativeMethods
     internal static extern bool GetCursorPos(out POINT lpPoint);
 
     [DllImport("user32.dll")]
+    private static extern uint GetMessagePos();
+
+    // Cursor position stamped on the message being handled (signed 16-bit screen coordinates).
+    internal static POINT GetMessageCursorPos()
+    {
+        var packed = GetMessagePos();
+        return new POINT { X = unchecked((short)packed), Y = unchecked((short)(packed >> 16)) };
+    }
+
+    [DllImport("user32.dll")]
     internal static extern short GetAsyncKeyState(int vKey);
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -145,6 +155,11 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool IsZoomed(IntPtr hWnd);
+
+    internal static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new(-4);
+
+    [DllImport("user32.dll")]
+    internal static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
 
     [DllImport("user32.dll")]
     internal static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
@@ -774,6 +789,41 @@ internal static class NativeMethods
 
         reason = string.Empty;
         return true;
+    }
+
+    // HWND_TOP from a background process does not rise above the focused app's window. Going topmost and
+    // straight back does, without activating anything. A window that was already topmost stays so.
+    // It enters the topmost band underneath Nook's own windows, so it never flashes over the dock or preview.
+    internal static bool RaiseWithoutActivating(IntPtr hwnd)
+    {
+        const int wsExTopmost = 0x00000008;
+        const int flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        var wasTopmost = (GetWindowLong(hwnd, GWL_EXSTYLE) & wsExTopmost) != 0;
+        var below = IntPtr.Zero;
+        for (var other = GetWindow(hwnd, 0 /* GW_HWNDFIRST */);
+             other != IntPtr.Zero && (GetWindowLong(other, GWL_EXSTYLE) & wsExTopmost) != 0;
+             other = GetWindow(other, 2 /* GW_HWNDNEXT */))
+        {
+            GetWindowThreadProcessId(other, out var processId);
+            if (processId == (uint)Environment.ProcessId && other != hwnd && IsWindowVisible(other))
+            {
+                below = other;
+            }
+        }
+
+        var raised = SetWindowPos(hwnd, below == IntPtr.Zero ? HWND_TOPMOST : below, 0, 0, 0, 0, flags);
+        if (!wasTopmost)
+        {
+            raised &= SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+        }
+
+        return raised;
+    }
+
+    internal static void MakeClickThrough(IntPtr hwnd)
+    {
+        const int wsExTransparent = 0x00000020;
+        SetWindowLong(hwnd, GWL_EXSTYLE, GetWindowLong(hwnd, GWL_EXSTYLE) | wsExTransparent);
     }
 
     internal static void MarkAsToolWindow(IntPtr hwnd)

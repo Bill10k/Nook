@@ -12,7 +12,7 @@
         UseLayoutRounding="True"
         SnapsToDevicePixels="True"
         Background="Transparent"
-        Foreground="#EEF2F7">
+        Foreground="{DynamicResource PreviewTextBrush}">
     <Window.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
@@ -24,9 +24,11 @@
     <Grid x:Name="PreviewRoot"
           Background="Transparent">
         <Border x:Name="HoverPreviewCard"
-                CornerRadius="12"
+                CornerRadius="{DynamicResource DockCornerRadius}"
                 Padding="10"
-                BorderThickness="1"
+                Background="{DynamicResource PreviewBackgroundBrush}"
+                BorderBrush="{DynamicResource DockBorderBrush}"
+                BorderThickness="{DynamicResource DockBorderThickness}"
                 Cursor="Hand"
                 Tag="{Binding}"
                 MouseEnter="HoverPreviewCard_MouseEnter"
@@ -35,19 +37,6 @@
                 MouseLeftButtonUp="HoverPreviewCard_MouseLeftButtonUp"
                 ContextMenuOpening="PreviewContextMenu_Opening"
                 ContextMenuClosing="PreviewContextMenu_Closing">
-            <Border.Background>
-                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                    <GradientStop Color="#F5161B24" Offset="0"/>
-                    <GradientStop Color="#F20E1219" Offset="1"/>
-                </LinearGradientBrush>
-            </Border.Background>
-            <Border.BorderBrush>
-                <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                    <GradientStop Color="#6610B981" Offset="0"/>
-                    <GradientStop Color="#38FFFFFF" Offset="0.45"/>
-                    <GradientStop Color="#26FFFFFF" Offset="1"/>
-                </LinearGradientBrush>
-            </Border.BorderBrush>
             <Border.ContextMenu>
                 <ContextMenu Style="{StaticResource GlassContextMenuStyle}">
                     <MenuItem Header="Restore"
@@ -92,8 +81,8 @@
                             Width="26"
                             Height="26"
                             CornerRadius="7"
-                            Background="#18FFFFFF"
-                            BorderBrush="#3610B981"
+                            Background="{DynamicResource TileBackgroundBrush}"
+                            BorderBrush="{DynamicResource TileBorderBrush}"
                             BorderThickness="1"
                             Margin="0,0,9,0"
                             VerticalAlignment="Center">
@@ -128,11 +117,11 @@
                         <TextBlock Text="{Binding PreviewAppName}"
                                    FontSize="12"
                                    FontWeight="SemiBold"
-                                   Foreground="#F3F7FB"
+                                   Foreground="{DynamicResource PreviewTextBrush}"
                                    TextTrimming="CharacterEllipsis"/>
                         <TextBlock Text="{Binding PreviewWindowTitle}"
                                    FontSize="10.5"
-                                   Foreground="#9BA8B8"
+                                   Foreground="{DynamicResource PreviewMutedBrush}"
                                    Margin="0,1,0,0"
                                    TextTrimming="CharacterEllipsis"
                                    Visibility="{Binding PreviewWindowTitleVisibility}"/>
@@ -170,15 +159,15 @@
                                 VerticalAlignment="Stretch"
                                 MinWidth="1"
                                 MinHeight="1"
-                                Background="#0B0F16"
-                                BorderBrush="#3210B981"
+                                Background="{DynamicResource PreviewSurfaceBrush}"
+                                BorderBrush="{DynamicResource TileBorderBrush}"
                                 BorderThickness="1"
-                                CornerRadius="8"
+                                CornerRadius="{DynamicResource PreviewSurfaceCornerRadius}"
                                 ClipToBounds="True"
                                 SizeChanged="HoverPreviewSurface_SizeChanged"/>
                     </Grid>
 
-                    <Border Background="#18FFFFFF"
+                    <Border Background="{DynamicResource PreviewPanelBrush}"
                             CornerRadius="6"
                             Padding="10"
                             Visibility="{Binding MediaInfoVisibility}">
@@ -196,13 +185,13 @@
                                        TextTrimming="CharacterEllipsis"/>
                             <TextBlock Grid.Row="1"
                                        Text="{Binding StatusText}"
-                                       Foreground="#EEF2F7"
+                                       Foreground="{DynamicResource PreviewTextBrush}"
                                        FontSize="10"
                                        Margin="0,4,0,0"
                                        TextTrimming="CharacterEllipsis"/>
                             <TextBlock Grid.Row="2"
                                        Text="{Binding DetailText}"
-                                       Foreground="{StaticResource TextMuted}"
+                                       Foreground="{DynamicResource PreviewMutedBrush}"
                                        FontSize="10"
                                        Margin="0,3,0,0"
                                        TextTrimming="CharacterEllipsis"/>
@@ -216,7 +205,7 @@
                         </Grid>
                     </Border>
 
-                    <Border Background="#CC0C0F14"
+                    <Border Background="{DynamicResource PreviewPanelBrush}"
                             CornerRadius="6"
                             Padding="10"
                             Visibility="{Binding StatusOnlyPreviewVisibility}">
@@ -228,12 +217,12 @@
                             </Grid.RowDefinitions>
                             <TextBlock Grid.Row="0"
                                        Text="{Binding Title}"
-                                       Foreground="#EEF2F7"
+                                       Foreground="{DynamicResource PreviewTextBrush}"
                                        FontSize="11"
                                        TextTrimming="CharacterEllipsis"/>
                             <TextBlock Grid.Row="1"
                                        Text="{Binding PreviewStatusReason}"
-                                       Foreground="{StaticResource TextMuted}"
+                                       Foreground="{DynamicResource PreviewMutedBrush}"
                                        FontSize="10"
                                        Margin="0,4,0,0"
                                        TextTrimming="CharacterEllipsis"/>
@@ -249,7 +238,7 @@
                             CornerRadius="6"
                             Visibility="{Binding ClosedOverlayVisibility}">
                         <TextBlock Text="Window closed"
-                                   Foreground="{StaticResource TextMuted}"
+                                   Foreground="{DynamicResource PreviewMutedBrush}"
                                    FontSize="12"
                                    HorizontalAlignment="Center"
                                    VerticalAlignment="Center"/>

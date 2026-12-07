@@ -2,10 +2,10 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Nook"
-        Width="72"
-        Height="64"
-        MinWidth="64"
-        MinHeight="64"
+        Width="74"
+        Height="74"
+        MinWidth="40"
+        MinHeight="40"
         WindowStyle="None"
         ResizeMode="NoResize"
         ShowInTaskbar="False"
@@ -32,28 +32,16 @@
 
         <!-- Compact Floating Nook Dock -->
         <Border x:Name="DockSurface"
-                CornerRadius="16"
-                BorderThickness="1"
+                CornerRadius="{DynamicResource DockCornerRadius}"
+                Background="{DynamicResource DockBackgroundBrush}"
+                BorderBrush="{DynamicResource DockBorderBrush}"
+                BorderThickness="{DynamicResource DockBorderThickness}"
                 Padding="8"
                 MouseLeftButtonDown="DockSurface_MouseLeftButtonDown"
                 MouseMove="DockSurface_MouseMove"
                 MouseLeftButtonUp="DockSurface_MouseLeftButtonUp"
                 ContextMenuOpening="DockContextMenu_Opening"
                 ContextMenuClosing="DockContextMenu_Closing">
-            <Border.Background>
-                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                    <GradientStop Color="#EB13161C" Offset="0"/>
-                    <GradientStop Color="#E20D1015" Offset="0.55"/>
-                    <GradientStop Color="#EC161B22" Offset="1"/>
-                </LinearGradientBrush>
-            </Border.Background>
-            <Border.BorderBrush>
-                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                    <GradientStop Color="#4410B981" Offset="0"/>
-                    <GradientStop Color="#2AFFFFFF" Offset="0.45"/>
-                    <GradientStop Color="#16FFFFFF" Offset="1"/>
-                </LinearGradientBrush>
-            </Border.BorderBrush>
             <Border.ContextMenu>
                 <ContextMenu Style="{StaticResource GlassContextMenuStyle}">
                     <MenuItem Header="{Binding ToggleOrientationMenuText}"
@@ -86,12 +74,19 @@
                         </MenuItem.Icon>
                     </MenuItem>
                     <Separator Style="{StaticResource GlassSeparatorStyle}"/>
+                    <MenuItem Header="Settings... (Ctrl+Alt+,)"
+                              Style="{StaticResource GlassMenuItemStyle}"
+                              Click="SettingsMenuItem_Click"/>
                     <MenuItem Header="Hide Dock (Ctrl+Alt+H)"
                               Style="{StaticResource GlassMenuItemStyle}"
                               Click="HideDockMenuItem_Click"/>
                     <MenuItem Header="Restore All Windows"
                               Style="{StaticResource GlassMenuItemStyle}"
                               Click="RestoreAllMenuItem_Click"/>
+                    <Separator Style="{StaticResource GlassSeparatorStyle}"/>
+                    <MenuItem Header="Exit Nook"
+                              Style="{StaticResource GlassMenuItemStyle}"
+                              Click="ExitMenuItem_Click"/>
                 </ContextMenu>
             </Border.ContextMenu>
 
@@ -105,9 +100,11 @@
                             CornerRadius="2"
                             Cursor="SizeAll"
                             ToolTip="Drag to move Nook dock"
+                            ToolTipOpening="DockToolTip_Opening"
+                            ToolTipService.InitialShowDelay="400"
                             VerticalAlignment="Center"
                             HorizontalAlignment="Center"
-                            Background="#B810B981"/>
+                            Background="{DynamicResource GripBrush}"/>
 
                     <ScrollViewer x:Name="DockItemsScroll"
                                   VerticalScrollBarVisibility="Hidden"
@@ -127,13 +124,14 @@
                                 <DataTemplate>
                                     <Border x:Name="IconTile"
                                             Tag="{Binding}"
-                                            Width="48"
-                                            Height="48"
+                                            Width="{DynamicResource TileSize}"
+                                            Height="{DynamicResource TileSize}"
                                             Margin="{Binding DataContext.IconItemMargin, RelativeSource={RelativeSource AncestorType=Window}}"
-                                            CornerRadius="12"
+                                            CornerRadius="{DynamicResource TileCornerRadius}"
                                             BorderThickness="1"
                                             Cursor="Hand"
-                                            ToolTip="{Binding CardTitle}"
+                                            ToolTipOpening="DockToolTip_Opening"
+                                            ToolTipService.InitialShowDelay="400"
                                             RenderTransformOrigin="0.5,0.5"
                                             Loaded="Card_Loaded"
                                             Unloaded="Card_Unloaded"
@@ -141,20 +139,28 @@
                                             MouseLeftButtonUp="Card_MouseLeftButtonUp"
                                             MouseEnter="Card_MouseEnter"
                                             MouseLeave="Card_MouseLeave"
+                                            MouseMove="Card_MouseMove"
                                             ContextMenuOpening="DockContextMenu_Opening"
                                             ContextMenuClosing="DockContextMenu_Closing">
                                         <Border.Style>
                                             <Style TargetType="{x:Type Border}">
-                                                <Setter Property="Background" Value="#881B2028"/>
-                                                <Setter Property="BorderBrush" Value="#26FFFFFF"/>
+                                                <Setter Property="Background" Value="{DynamicResource TileBackgroundBrush}"/>
+                                                <Setter Property="BorderBrush" Value="{DynamicResource TileBorderBrush}"/>
                                                 <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsActive}" Value="True">
+                                                        <Setter Property="Background" Value="{DynamicResource TileActiveBackgroundBrush}"/>
+                                                        <Setter Property="BorderBrush" Value="{DynamicResource TileActiveBorderBrush}"/>
+                                                    </DataTrigger>
                                                     <Trigger Property="IsMouseOver" Value="True">
-                                                        <Setter Property="Background" Value="#B8242B35"/>
-                                                        <Setter Property="BorderBrush" Value="#9910B981"/>
+                                                        <Setter Property="Background" Value="{DynamicResource TileHoverBackgroundBrush}"/>
+                                                        <Setter Property="BorderBrush" Value="{DynamicResource TileHoverBorderBrush}"/>
                                                     </Trigger>
                                                 </Style.Triggers>
                                             </Style>
                                         </Border.Style>
+                                        <Border.ToolTip>
+                                            <ToolTip Content="{Binding CardTitle}"/>
+                                        </Border.ToolTip>
                                         <Border.ContextMenu>
                                             <ContextMenu Style="{StaticResource GlassContextMenuStyle}">
                                                 <MenuItem Header="Restore"
@@ -184,9 +190,9 @@
 
                                         <Grid>
                                             <!-- Fallback monogram when AppIcon is null -->
-                                            <Border Width="28"
-                                                    Height="28"
-                                                    CornerRadius="7"
+                                            <Border Width="32"
+                                                    Height="32"
+                                                    CornerRadius="8"
                                                     Background="#2610B981"
                                                     BorderBrush="#5010B981"
                                                     BorderThickness="1"
@@ -203,7 +209,7 @@
                                                     </Style>
                                                 </Border.Style>
                                                 <TextBlock Text="{Binding ProcessName}"
-                                                           MaxWidth="22"
+                                                           MaxWidth="26"
                                                            FontSize="9"
                                                            FontWeight="SemiBold"
                                                            Foreground="#34D399"
@@ -213,23 +219,35 @@
                                             </Border>
 
                                             <Image Source="{Binding AppIcon}"
-                                                   Width="32"
-                                                   Height="32"
+                                                   Width="{DynamicResource IconImageSize}"
+                                                   Height="{DynamicResource IconImageSize}"
                                                    Stretch="Uniform"
                                                    SnapsToDevicePixels="True"
                                                    HorizontalAlignment="Center"
                                                    VerticalAlignment="Center"
                                                    RenderOptions.BitmapScalingMode="HighQuality"/>
 
-                                            <!-- Subtle emerald active dot at bottom -->
+                                            <!-- Activity indicator: emerald only while the app reports real activity -->
                                             <Border Width="12"
-                                                    Height="2.5"
-                                                    CornerRadius="1.25"
-                                                    Background="#10B981"
-                                                    Opacity="0.88"
+                                                    Height="3"
+                                                    CornerRadius="1.5"
                                                     HorizontalAlignment="Center"
                                                     VerticalAlignment="Bottom"
-                                                    Margin="0,0,0,3"/>
+                                                    Margin="0,0,0,3">
+                                                <Border.Style>
+                                                    <Style TargetType="{x:Type Border}">
+                                                        <Setter Property="Background" Value="{DynamicResource IndicatorIdleBrush}"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsActive}" Value="True">
+                                                                <Setter Property="Background" Value="{DynamicResource IndicatorActiveBrush}"/>
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding IsSourceAlive}" Value="False">
+                                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Border.Style>
+                                            </Border>
 
                                             <!-- Status badge dot when active -->
                                             <Ellipse Width="8"
@@ -240,7 +258,7 @@
                                                      StrokeThickness="1.5"
                                                      HorizontalAlignment="Right"
                                                      VerticalAlignment="Top"
-                                                     Margin="0,4,4,0"/>
+                                                     Margin="0,5,5,0"/>
                                         </Grid>
                                     </Border>
                                 </DataTemplate>

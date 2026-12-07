@@ -1,0 +1,140 @@
+<Window x:Class="LiveShelf.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Nook Settings"
+        Width="660"
+        Height="520"
+        MinWidth="560"
+        MinHeight="440"
+        WindowStartupLocation="CenterScreen"
+        Background="#14171C"
+        Foreground="#EEF2F7"
+        FontSize="13">
+    <Window.Resources>
+        <Style TargetType="TextBlock" x:Key="Heading">
+            <Setter Property="FontSize" Value="17"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Margin" Value="0,0,0,12"/>
+        </Style>
+        <Style TargetType="TextBlock" x:Key="Label">
+            <Setter Property="Margin" Value="0,10,0,4"/>
+            <Setter Property="Foreground" Value="#D3DCE6"/>
+        </Style>
+        <Style TargetType="TextBlock" x:Key="Note">
+            <Setter Property="Margin" Value="0,8,0,0"/>
+            <Setter Property="Foreground" Value="#9AA5B4"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+        <Style TargetType="Slider">
+            <Setter Property="IsSnapToTickEnabled" Value="True"/>
+            <Setter Property="AutoToolTipPlacement" Value="TopLeft"/>
+        </Style>
+        <Style TargetType="CheckBox">
+            <Setter Property="Foreground" Value="#EEF2F7"/>
+            <Setter Property="Margin" Value="0,12,0,0"/>
+        </Style>
+        <Style TargetType="RadioButton">
+            <Setter Property="Foreground" Value="#EEF2F7"/>
+            <Setter Property="Margin" Value="0,0,18,0"/>
+        </Style>
+        <Style TargetType="ListBoxItem">
+            <Setter Property="Foreground" Value="#EEF2F7"/>
+            <Setter Property="Padding" Value="12,8"/>
+        </Style>
+    </Window.Resources>
+
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="170"/>
+            <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+
+        <ListBox x:Name="Nav" Background="#101317" BorderThickness="0" Padding="4,12"
+                 SelectionChanged="Nav_SelectionChanged">
+            <ListBoxItem Content="Appearance"/>
+            <ListBoxItem Content="Behaviour"/>
+            <ListBoxItem Content="Position and Display"/>
+            <ListBoxItem Content="Shortcuts"/>
+            <ListBoxItem Content="About Nook"/>
+        </ListBox>
+
+        <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto" Padding="22,18">
+            <Grid x:Name="Pages">
+                <StackPanel>
+                    <TextBlock Text="Appearance" Style="{StaticResource Heading}"/>
+
+                    <!-- Live sample: uses the same resources as the dock -->
+                    <Border Padding="16" CornerRadius="10">
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                <GradientStop Color="#2B4A6F" Offset="0"/>
+                                <GradientStop Color="#6B4C7A" Offset="1"/>
+                            </LinearGradientBrush>
+                        </Border.Background>
+                        <Border HorizontalAlignment="Center" Padding="8"
+                                Background="{DynamicResource DockBackgroundBrush}"
+                                BorderBrush="{DynamicResource DockBorderBrush}"
+                                BorderThickness="{DynamicResource DockBorderThickness}"
+                                CornerRadius="{DynamicResource DockCornerRadius}">
+                            <StackPanel x:Name="SampleTiles" Orientation="Horizontal"/>
+                        </Border>
+                    </Border>
+
+                    <TextBlock Text="Theme" Style="{StaticResource Label}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <RadioButton x:Name="ObsidianTheme" Content="Smoked Obsidian" Checked="Setting_Changed"/>
+                        <RadioButton x:Name="GlassTheme" Content="Transparent Glass" Checked="Setting_Changed"/>
+                    </StackPanel>
+                    <TextBlock Text="Dock opacity" Style="{StaticResource Label}"/>
+                    <Slider x:Name="DockOpacitySlider" Minimum="0.4" Maximum="1" TickFrequency="0.05" AutoToolTipPrecision="2" ValueChanged="Slider_Changed"/>
+                    <TextBlock Text="Icon size" Style="{StaticResource Label}"/>
+                    <Slider x:Name="IconSizeSlider" Minimum="24" Maximum="56" TickFrequency="2" ValueChanged="Slider_Changed"/>
+                    <TextBlock Text="Tile spacing" Style="{StaticResource Label}"/>
+                    <Slider x:Name="SpacingSlider" Minimum="2" Maximum="16" TickFrequency="1" ValueChanged="Slider_Changed"/>
+                    <TextBlock Text="Corner radius" Style="{StaticResource Label}"/>
+                    <Slider x:Name="RadiusSlider" Minimum="0" Maximum="32" TickFrequency="2" ValueChanged="Slider_Changed"/>
+                    <TextBlock Text="Emerald accent intensity" Style="{StaticResource Label}"/>
+                    <Slider x:Name="AccentSlider" Minimum="0" Maximum="1" TickFrequency="0.05" AutoToolTipPrecision="2" ValueChanged="Slider_Changed"/>
+                    <TextBlock Text="Shadow intensity" Style="{StaticResource Label}"/>
+                    <Slider x:Name="ShadowSlider" Minimum="0" Maximum="1" TickFrequency="0.05" AutoToolTipPrecision="2" ValueChanged="Slider_Changed"/>
+                    <CheckBox x:Name="BorderCheck" Content="Show borders" Checked="Setting_Changed" Unchecked="Setting_Changed"/>
+                    <Button Content="Restore defaults" HorizontalAlignment="Left" Margin="0,18,0,0" Padding="12,5" Click="Defaults_Click"/>
+                </StackPanel>
+
+                <StackPanel>
+                    <TextBlock Text="Behaviour" Style="{StaticResource Heading}"/>
+                    <TextBlock Text="Hover preview delay (ms)" Style="{StaticResource Label}"/>
+                    <Slider x:Name="HoverDelaySlider" Minimum="200" Maximum="3000" TickFrequency="100" ValueChanged="Slider_Changed"/>
+                    <TextBlock Text="Preview dismissal delay (ms)" Style="{StaticResource Label}"/>
+                    <Slider x:Name="DismissDelaySlider" Minimum="100" Maximum="1500" TickFrequency="50" ValueChanged="Slider_Changed"/>
+                    <TextBlock Text="Preview size" Style="{StaticResource Label}"/>
+                    <Slider x:Name="PreviewScaleSlider" Minimum="0.75" Maximum="1.5" TickFrequency="0.05" AutoToolTipPrecision="2" ValueChanged="Slider_Changed"/>
+                    <CheckBox x:Name="PeekCheck" Content="Peek: show the real window while the pointer is on its preview" Checked="Setting_Changed" Unchecked="Setting_Changed"/>
+                    <TextBlock Text="Dock orientation" Style="{StaticResource Label}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <RadioButton x:Name="HorizontalRadio" GroupName="Orientation" Content="Horizontal" Checked="Orientation_Changed"/>
+                        <RadioButton x:Name="VerticalRadio" GroupName="Orientation" Content="Vertical" Checked="Orientation_Changed"/>
+                    </StackPanel>
+                </StackPanel>
+
+                <StackPanel>
+                    <TextBlock Text="Position and Display" Style="{StaticResource Heading}"/>
+                    <TextBlock Text="Drag the grip on the dock to move it, including to another monitor. The position is remembered." Style="{StaticResource Note}"/>
+                    <Button Content="Reset dock position" HorizontalAlignment="Left" Margin="0,14,0,0" Padding="12,5" Click="ResetPosition_Click"/>
+                </StackPanel>
+
+                <StackPanel>
+                    <TextBlock Text="Shortcuts" Style="{StaticResource Heading}"/>
+                    <TextBlock x:Name="ShortcutList" LineHeight="26"/>
+                    <TextBlock Text="Shortcuts are fixed in this version." Style="{StaticResource Note}"/>
+                </StackPanel>
+
+                <StackPanel>
+                    <TextBlock Text="About Nook" Style="{StaticResource Heading}"/>
+                    <TextBlock x:Name="VersionText"/>
+                    <TextBlock Text="A floating dock that shelves windows and keeps them one hover away." Style="{StaticResource Note}"/>
+                </StackPanel>
+            </Grid>
+        </ScrollViewer>
+    </Grid>
+</Window>

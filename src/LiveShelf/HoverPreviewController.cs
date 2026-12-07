@@ -224,6 +224,8 @@ internal static class HoverPreviewLayout
     internal const double CardPaddingDip = 20;
     internal const double DefaultHostHeightDip = 148;
     internal const double CardGapDip = 6;
+
+    internal static double SizeScale { get; set; } = 1.0;
     internal const double WorkAreaMarginDip = 8;
 
     internal static (double CardWidthDip, double HostHeightDip) ComputeAdaptiveCardSizeDip(
@@ -253,11 +255,11 @@ internal static class HoverPreviewLayout
             : 1.6;
 
         var maxCardWidthDip = Math.Max(180, workWidthDip);
-        var maxSurfaceWidthDip = Math.Max(160, Math.Min(312, maxCardWidthDip - CardPaddingDip));
-        var maxSurfaceHeightDip = Math.Max(96, Math.Min(216, workHeightDip - DockLayoutGeometry.DockCrossAxisDip - CardGapDip - 76));
+        var maxSurfaceWidthDip = Math.Max(160, Math.Min(312 * SizeScale, maxCardWidthDip - CardPaddingDip));
+        var maxSurfaceHeightDip = Math.Max(96, Math.Min(216 * SizeScale, workHeightDip - DockLayoutGeometry.DockCrossAxisDip - CardGapDip - 76));
 
         // Maintain exact source aspect ratio within taskbar-style bounds (~260x160 landscape, ~175x215 portrait).
-        const double targetArea = 256.0 * 160.0;
+        var targetArea = 256.0 * 160.0 * SizeScale * SizeScale;
         var surfaceWidthDip = Math.Sqrt(targetArea * aspect);
         var surfaceHeightDip = surfaceWidthDip / aspect;
 

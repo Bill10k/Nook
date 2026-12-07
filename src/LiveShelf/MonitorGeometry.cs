@@ -118,6 +118,63 @@ internal static class MonitorGeometry
             parkedY + height);
     }
 
+    // A monitor key also holds the bounds and DPI, so it changes with the scaling or resolution. The
+    // device name does not: it is still the same screen.
+    internal static DisplayMonitor? FindByKey(string key, IReadOnlyList<DisplayMonitor> monitors)
+    {
+        var device = key.Split(':')[0];
+        foreach (var monitor in monitors)
+        {
+            if (string.Equals(monitor.Key, key, StringComparison.Ordinal))
+            {
+                return monitor;
+            }
+        }
+
+        foreach (var monitor in monitors)
+        {
+            if (string.Equals(monitor.DeviceName, device, StringComparison.Ordinal))
+            {
+                return monitor;
+            }
+        }
+
+        return null;
+    }
+
+    // The bounds the monitor had when the key was made.
+    internal static bool TryGetKeyBounds(string key, out NativeMethods.RECT bounds)
+    {
+        bounds = default;
+        var parts = key.Split(':');
+        var edges = parts.Length > 1 ? parts[1].Split(',') : [];
+        if (edges.Length != 4 ||
+            !int.TryParse(edges[0], out var left) || !int.TryParse(edges[1], out var top) ||
+            !int.TryParse(edges[2], out var right) || !int.TryParse(edges[3], out var bottom))
+        {
+            return false;
+        }
+
+        bounds = new NativeMethods.RECT(left, top, right, bottom);
+        return true;
+    }
+
+    // Nook is system-DPI aware, so rects on a monitor with another DPI are virtualized. Windows converts
+    // them lossily when any edge hangs outside the monitor (maximized frames), so Peek converts them itself.
+    internal static NativeMethods.RECT MapBetweenMonitorSpaces(
+        NativeMethods.RECT rect,
+        NativeMethods.RECT fromBounds,
+        NativeMethods.RECT toBounds)
+    {
+        var scaleX = toBounds.Width / (double)Math.Max(1, fromBounds.Width);
+        var scaleY = toBounds.Height / (double)Math.Max(1, fromBounds.Height);
+        return new NativeMethods.RECT(
+            toBounds.Left + (int)Math.Round((rect.Left - fromBounds.Left) * scaleX),
+            toBounds.Top + (int)Math.Round((rect.Top - fromBounds.Top) * scaleY),
+            toBounds.Left + (int)Math.Round((rect.Right - fromBounds.Left) * scaleX),
+            toBounds.Top + (int)Math.Round((rect.Bottom - fromBounds.Top) * scaleY));
+    }
+
     // Parking rect whose nearest monitor is the window's own monitor. Parking beside a monitor with a
     // different DPI makes Windows rescale the window (position and size) and, for per-monitor DPI
     // apps, costs 0.8s+ and lands the first attempt visibly on that other monitor.

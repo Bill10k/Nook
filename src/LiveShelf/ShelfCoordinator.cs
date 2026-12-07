@@ -27,6 +27,11 @@ internal sealed class MultiMonitorShelfManager : IDisposable
         }
     }
 
+    internal void RestoreAllWindows()
+    {
+        Shelver?.RestoreAllWindows();
+    }
+
     internal void RestoreAll()
     {
         Shelver?.RestoreAll();
@@ -116,14 +121,8 @@ internal sealed class MultiMonitorShelfManager : IDisposable
         }
 
         var current = _window.Monitor;
-        var match = monitors.FirstOrDefault(m =>
-            string.Equals(m.Key, current.Key, StringComparison.Ordinal));
-        if (match.Key is null)
-        {
-            match = monitors.FirstOrDefault(m => m.IsPrimary, monitors[0]);
-        }
-
-        _window.SetMonitor(match);
+        _window.SetMonitor(MonitorGeometry.FindByKey(current.Key, monitors)
+            ?? monitors.FirstOrDefault(m => m.IsPrimary, monitors[0]));
     }
 
     private ShelfTarget? ResolveShelfTarget(IntPtr sourceHwnd, NativeMethods.RECT sourceRect)
