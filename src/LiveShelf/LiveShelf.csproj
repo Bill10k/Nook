@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -7,20 +7,31 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
+    <AssemblyName>Nook</AssemblyName>
     <Version>0.2.0</Version>
-    <AssemblyTitle>Live Shelf</AssemblyTitle>
-    <Product>Live Shelf</Product>
-    <Description>Windows-native shelf for turning hidden windows into live task cards.</Description>
+    <AssemblyTitle>Nook</AssemblyTitle>
+    <Product>Nook</Product>
+    <Description>A floating dock that shelves windows and keeps them one hover away.</Description>
     <Authors>Live Shelf contributors</Authors>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <RepositoryType>git</RepositoryType>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <ApplicationIcon>..\..\assets\icon\nook.ico</ApplicationIcon>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="..\..\assets\icon\nook.ico">
+      <Link>Assets\nook.ico</Link>
+    </Resource>
+    <Resource Include="..\..\assets\icon\nook-256.png">
+      <Link>Assets\nook-256.png</Link>
+    </Resource>
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\LiveShelf.Bridge\LiveShelf.Bridge.csproj"

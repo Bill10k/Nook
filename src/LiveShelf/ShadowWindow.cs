@@ -21,6 +21,7 @@ internal sealed class ShadowWindow : Window
     internal ShadowWindow()
     {
         Title = "Nook Shadow";
+        Icon = App.WindowIcon;
         WindowStyle = WindowStyle.None;
         ResizeMode = ResizeMode.NoResize;
         AllowsTransparency = true;

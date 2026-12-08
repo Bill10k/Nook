@@ -768,6 +768,7 @@ TestSettingsPersistence();
 TestThemeApplication();
 TestRaiseWithoutActivating();
 TestDockAnchors();
+TestOfficialApplicationIconAssets();
 
 if (failures.Count > 0)
 {
@@ -1543,4 +1544,123 @@ static void TestRaiseWithoutActivating()
     }
 
     Console.WriteLine("Peek z-order tests passed.");
+}
+
+static void TestOfficialApplicationIconAssets()
+{
+    Console.WriteLine("=== Official Application Icon Asset Tests ===");
+
+    var baseDir = AppContext.BaseDirectory;
+    var rootDir = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", ".."));
+    var iconDir = Path.Combine(rootDir, "assets", "icon");
+    Check(Directory.Exists(iconDir), $"Missing dedicated icon asset directory: {iconDir}");
+
+    var requiredFiles = new[]
+    {
+        "nook-reference.jpg",
+        "nook-source-1024.png",
+        "nook-transparent-1024.png",
+        "nook-256.png",
+        "nook.ico"
+    };
+    foreach (var name in requiredFiles)
+    {
+        Check(File.Exists(Path.Combine(iconDir, name)), $"Missing required icon asset: {name}");
+    }
+
+    var icoPath = Path.Combine(iconDir, "nook.ico");
+    using (var icoStream = File.OpenRead(icoPath))
+    {
+        var decoder = new System.Windows.Media.Imaging.IconBitmapDecoder(
+            icoStream,
+            System.Windows.Media.Imaging.BitmapCreateOptions.PreservePixelFormat,
+            System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
+
+        var expectedSizes = new[] { 16, 24, 32, 48, 64, 128, 256 };
+        var foundSizes = decoder.Frames.Select(f => f.PixelWidth).OrderBy(x => x).ToArray();
+        Check(
+            expectedSizes.All(s => decoder.Frames.Any(f => f.PixelWidth == s && f.PixelHeight == s)),
+            $"ICO must contain all standard Windows resolutions (16..256); found [{string.Join(", ", foundSizes)}]");
+
+        foreach (var frame in decoder.Frames)
+        {
+            var corner = new byte[4];
+            frame.CopyPixels(new System.Windows.Int32Rect(0, 0, 1, 1), corner, 4, 0);
+            Check(corner[3] == 0, $"ICO frame {frame.PixelWidth}x{frame.PixelHeight} corner must be transparent (alpha={corner[3]})");
+
+            var center = new byte[4];
+            frame.CopyPixels(new System.Windows.Int32Rect(frame.PixelWidth / 2, frame.PixelHeight / 2, 1, 1), center, 4, 0);
+            Check(center[3] > 200, $"ICO frame {frame.PixelWidth}x{frame.PixelHeight} center must be opaque (alpha={center[3]})");
+        }
+    }
+
+    foreach (var (fileName, expectedPx) in new[] { ("nook-256.png", 256), ("nook-transparent-1024.png", 1024) })
+    {
+        using var pngStream = File.OpenRead(Path.Combine(iconDir, fileName));
+        var pngDecoder = new System.Windows.Media.Imaging.PngBitmapDecoder(
+            pngStream,
+            System.Windows.Media.Imaging.BitmapCreateOptions.PreservePixelFormat,
+            System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
+        var frame = pngDecoder.Frames[0];
+        Check(frame.PixelWidth == expectedPx && frame.PixelHeight == expectedPx,
+            $"{fileName} dimensions expected {expectedPx}x{expectedPx}, got {frame.PixelWidth}x{frame.PixelHeight}");
+        var corner = new byte[4];
+        frame.CopyPixels(new System.Windows.Int32Rect(0, 0, 1, 1), corner, 4, 0);
+        Check(corner[3] == 0, $"{fileName} corner must be transparent (alpha={corner[3]})");
+    }
+
+    // Verify built Nook.exe (matching Debug/Release configuration when present) embeds the Win32 icon, Nook metadata, and WPF resource stream
+    var configDir = new DirectoryInfo(baseDir).Parent?.Name ?? "Debug";
+    var tfmDir = new DirectoryInfo(baseDir).Name;
+    var appOutDir = Path.Combine(rootDir, "src", "LiveShelf", "bin", configDir, tfmDir);
+    var exePath = Path.Combine(appOutDir, "Nook.exe");
+    var dllPath = Path.Combine(appOutDir, "Nook.dll");
+    if (File.Exists(exePath) && File.Exists(dllPath))
+    {
+        var versionInfo = System.Diagnostics.FileVersionInfo.GetVersionInfo(exePath);
+        Check(versionInfo.ProductName == "Nook", $"Expected ProductName='Nook', got '{versionInfo.ProductName}'");
+        Check(versionInfo.FileDescription == "Nook", $"Expected FileDescription='Nook', got '{versionInfo.FileDescription}'");
+
+        var extracted = ExeIconNative.ExtractIconEx(exePath, 0, out var largeIcon, out var smallIcon, 1);
+        try
+        {
+            Check(extracted > 0 && largeIcon != IntPtr.Zero && smallIcon != IntPtr.Zero,
+                $"Nook.exe must embed a valid Win32 icon ({exePath})");
+        }
+        finally
+        {
+            if (largeIcon != IntPtr.Zero) ExeIconNative.DestroyIcon(largeIcon);
+            if (smallIcon != IntPtr.Zero) ExeIconNative.DestroyIcon(smallIcon);
+        }
+
+        var asm = Assembly.LoadFrom(dllPath);
+        Check(asm.GetName().Name == "Nook", $"Expected assembly name 'Nook', got '{asm.GetName().Name}'");
+        using var resStream = asm.GetManifestResourceStream("Nook.g.resources");
+        Check(resStream is not null, "Nook.g.resources manifest must exist");
+        using var reader = new System.Resources.ResourceReader(resStream!);
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Collections.DictionaryEntry entry in reader)
+        {
+            keys.Add(entry.Key?.ToString() ?? string.Empty);
+        }
+        Check(keys.Contains("assets/nook.ico"), "Compiled WPF resources must contain assets/nook.ico");
+        Check(keys.Contains("assets/nook-256.png"), "Compiled WPF resources must contain assets/nook-256.png");
+    }
+
+    Console.WriteLine("Official application icon asset tests passed.");
+}
+
+internal static class ExeIconNative
+{
+    [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    internal static extern uint ExtractIconEx(
+        string lpszFile,
+        int nIconIndex,
+        out IntPtr phiconLarge,
+        out IntPtr phiconSmall,
+        uint nIcons);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    internal static extern bool DestroyIcon(IntPtr hIcon);
 }

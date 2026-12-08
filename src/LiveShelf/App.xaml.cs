@@ -1,10 +1,24 @@
 using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
 namespace LiveShelf;
 
 public partial class App : Application
 {
+    private static readonly Lazy<ImageSource> CachedWindowIcon = new(() =>
+    {
+        var frame = BitmapFrame.Create(
+            new Uri("pack://application:,,,/Nook;component/Assets/nook.ico", UriKind.Absolute),
+            BitmapCreateOptions.None,
+            BitmapCacheOption.OnLoad);
+        frame.Freeze();
+        return frame;
+    });
+
+    internal static ImageSource WindowIcon => CachedWindowIcon.Value;
+
     private MultiMonitorShelfManager? _coordinator;
 
     protected override void OnStartup(StartupEventArgs e)

@@ -42,13 +42,13 @@ jobs:
           --runtime win-x64 `
           --self-contained true `
           -p:Version="$version" `
-          -p:PublishDir="${{ github.workspace }}\artifacts\publish\LiveShelf-win-x64\"
+          -p:PublishDir="${{ github.workspace }}\artifacts\publish\Nook-win-x64\"
 
       - name: Verify package contents
         shell: pwsh
         run: |
-          $publish = Join-Path $env:GITHUB_WORKSPACE "artifacts\publish\LiveShelf-win-x64"
-          foreach ($name in @("LiveShelf.exe", "liveshelf-agent.exe", "liveshelf-bridge.exe")) {
+          $publish = Join-Path $env:GITHUB_WORKSPACE "artifacts\publish\Nook-win-x64"
+          foreach ($name in @("Nook.exe", "liveshelf-agent.exe", "liveshelf-bridge.exe")) {
             $path = Join-Path $publish $name
             if (!(Test-Path -LiteralPath $path)) {
               throw "Missing release file: $name"
@@ -68,17 +68,21 @@ jobs:
             }
           }
           $expectedVersion = "${{ github.ref_name }}".TrimStart("v")
-          $actualVersion = (Get-Item (Join-Path $publish "LiveShelf.exe")).VersionInfo.ProductVersion
+          $versionInfo = (Get-Item (Join-Path $publish "Nook.exe")).VersionInfo
+          $actualVersion = $versionInfo.ProductVersion
           if ($actualVersion -notlike "$expectedVersion*") {
-            throw "LiveShelf.exe version '$actualVersion' does not match tag '$expectedVersion'"
+            throw "Nook.exe version '$actualVersion' does not match tag '$expectedVersion'"
+          }
+          if ($versionInfo.ProductName -ne "Nook") {
+            throw "Nook.exe ProductName '$($versionInfo.ProductName)' does not match 'Nook'"
           }
 
       - name: Zip package
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          $publish = Join-Path $env:GITHUB_WORKSPACE "artifacts\publish\LiveShelf-win-x64"
-          $zip = Join-Path $env:GITHUB_WORKSPACE "artifacts\LiveShelf-$tag-win-x64.zip"
+          $publish = Join-Path $env:GITHUB_WORKSPACE "artifacts\publish\Nook-win-x64"
+          $zip = Join-Path $env:GITHUB_WORKSPACE "artifacts\Nook-$tag-win-x64.zip"
           Compress-Archive -Path (Join-Path $publish "*") -DestinationPath $zip -Force
           if (!(Test-Path -LiteralPath $zip)) {
             throw "Release zip was not created"
@@ -87,7 +91,7 @@ jobs:
           $zipEntries = [System.IO.Compression.ZipFile]::OpenRead($zip)
           try {
             $entryNames = $zipEntries.Entries | ForEach-Object { $_.FullName.Replace("/", "\") }
-            foreach ($name in @("LiveShelf.exe", "liveshelf-agent.exe", "liveshelf-bridge.exe")) {
+            foreach ($name in @("Nook.exe", "liveshelf-agent.exe", "liveshelf-bridge.exe")) {
               if ($entryNames -notcontains $name) {
                 throw "Release zip missing: $name"
               }
@@ -101,7 +105,7 @@ jobs:
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v7
         with:
-          name: LiveShelf-${{ github.ref_name }}-win-x64
+          name: Nook-${{ github.ref_name }}-win-x64
           path: ${{ env.RELEASE_ZIP }}
 
       - name: Create GitHub Release
@@ -110,5 +114,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${{ github.ref_name }}" "$env:RELEASE_ZIP" `
-            --title "Live Shelf ${{ github.ref_name }}" `
-            --notes "Windows x64 self-contained beta build. Download the zip, extract it, and run LiveShelf.exe. This beta is not code-signed, so Windows SmartScreen may warn on first launch."
+            --title "Nook ${{ github.ref_name }}" `
+            --notes "Windows x64 self-contained beta build. Download the zip, extract it, and run Nook.exe. This beta is not code-signed, so Windows SmartScreen may warn on first launch."

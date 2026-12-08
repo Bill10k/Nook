@@ -757,7 +757,7 @@ internal static class NativeMethods
 
         if (hwnd == shelfHwnd || GetAncestor(hwnd, GA_ROOT) == shelfHwnd)
         {
-            reason = "Live Shelf cannot shelf itself";
+            reason = "Nook cannot shelf itself";
             return false;
         }
 

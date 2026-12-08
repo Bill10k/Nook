@@ -106,7 +106,7 @@ internal static class AgentHookInstaller
         }
 
         throw new FileNotFoundException(
-            "Live Shelf bridge executable was not found. Build the app once, then try connecting again.",
+            "Nook bridge executable was not found. Build the app once, then try connecting again.",
             Path.Combine(AppContext.BaseDirectory, BridgeFileName));
     }
 
@@ -146,7 +146,7 @@ internal static class AgentHookInstaller
     private static string EnsureCodexHookShim(string bridgePath)
     {
         var directory = Path.GetDirectoryName(bridgePath)
-            ?? throw new DirectoryNotFoundException("Live Shelf bridge install directory was not found.");
+            ?? throw new DirectoryNotFoundException("Nook bridge install directory was not found.");
         Directory.CreateDirectory(directory);
 
         var shimPath = Path.Combine(directory, CodexShimFileName);
