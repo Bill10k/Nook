@@ -1107,6 +1107,29 @@ void TestHoverPreviewStateMachineAndLayout()
     var activatedB = sm.OnShowTimerTick(_ => true);
     AssertTrue("B activates after delay completes", ReferenceEquals(activatedB, appB));
 
+    // 6a. The shown preview stays up while another tile is pending, and still closes if that tile is abandoned
+    sm.ResetAll();
+    hideRunning = false;
+    sm.OnIconEnter(appA);
+    sm.OnShowTimerTick(_ => true);
+    foreach (var next in new[] { appC, appB })
+    {
+        sm.OnIconLeave(next == appC ? appA : appC, pointerInActivePreview: false);
+        sm.OnIconEnter(next);
+        AssertTrue("No dismissal countdown while the next tile is pending", !hideRunning && ReferenceEquals(sm.ActiveItem, appA));
+    }
+
+    sm.OnIconLeave(appB, pointerInActivePreview: false);
+    AssertTrue("Leaving the pending tile dismisses the old preview", hideRunning && sm.State == HoverPreviewState.DismissalPending);
+    sm.OnIconEnter(appB);
+    sm.OnShowTimerTick(_ => false);
+    AssertTrue("A pending tile that cannot be shown dismisses the old preview", hideRunning);
+    sm.OnIconEnter(appC);
+    sm.OnItemRemoved(appC);
+    AssertTrue("Removing the pending tile dismisses the old preview", hideRunning);
+    sm.OnIconEnter(appB);
+    sm.OnShowTimerTick(_ => true);
+
     // 6b. Removing an active item returns active item and falls back to pending or Idle
     sm.OnIconEnter(appC);
     var removedActive = sm.OnItemRemoved(appB);

@@ -1054,8 +1054,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             return;
         }
 
-        // The preview already names the window, so no tooltip once it is up.
-        if (target.Tag is ShelvedWindow item && ReferenceEquals(_hoveredItem, item))
+        // The preview already names a window, and one stays up between tiles: a tile tooltip would cover it.
+        if (target.Tag is ShelvedWindow && _previewWindow is { IsActivePreviewVisible: true })
         {
             e.Handled = true;
             return;

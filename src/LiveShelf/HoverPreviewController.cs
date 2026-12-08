@@ -54,18 +54,19 @@ internal sealed class HoverPreviewStateMachine
         {
             State = HoverPreviewState.HoverPending;
         }
-        else if (State == HoverPreviewState.PreviewVisible)
+        else
         {
-            // Moving onto a different icon begins pending its 1s reveal while scheduling dismissal of the previous preview.
+            // Keep the current preview up until this tile's own preview replaces it. A dismissal countdown
+            // here would beat the show timer whenever the pointer crossed tiles, and the preview blinked.
             State = HoverPreviewState.DismissalPending;
             _stopHideTimer();
-            _startHideTimer();
         }
     }
 
     internal void OnIconLeave(ShelvedWindow? item, bool pointerInActivePreview)
     {
-        if (item is null || ReferenceEquals(PendingItem, item))
+        var abandonedPending = item is not null && ReferenceEquals(PendingItem, item);
+        if (item is null || abandonedPending)
         {
             PendingItem = null;
             _stopShowTimer();
@@ -75,7 +76,7 @@ internal sealed class HoverPreviewStateMachine
             }
         }
 
-        if (ActiveItem is not null && (item is null || ReferenceEquals(ActiveItem, item)))
+        if (ActiveItem is not null && (item is null || abandonedPending || ReferenceEquals(ActiveItem, item)))
         {
             if (pointerInActivePreview)
             {
@@ -102,6 +103,10 @@ internal sealed class HoverPreviewStateMachine
             if (ActiveItem is null)
             {
                 State = HoverPreviewState.Idle;
+            }
+            else if (item is not null)
+            {
+                DismissAfterDelay();
             }
 
             return null;
@@ -199,6 +204,10 @@ internal sealed class HoverPreviewStateMachine
         {
             PendingItem = null;
             _stopShowTimer();
+            if (ActiveItem is not null && !ReferenceEquals(ActiveItem, item))
+            {
+                DismissAfterDelay();
+            }
         }
 
         ShelvedWindow? removedActive = null;
@@ -215,6 +224,13 @@ internal sealed class HoverPreviewStateMachine
                 ? HoverPreviewState.HoverPending
                 : HoverPreviewState.Idle;
         return removedActive;
+    }
+
+    private void DismissAfterDelay()
+    {
+        State = HoverPreviewState.DismissalPending;
+        _stopHideTimer();
+        _startHideTimer();
     }
 }
 
