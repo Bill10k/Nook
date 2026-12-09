@@ -1,10 +1,29 @@
 # Changelog
 
-## v0.2.0 — Multi-monitor fixes
+## v0.2.0 — Tray icon, installer and multi-monitor fixes
 
-Single shelf HWND that follows the source window's monitor, plus the DPI and
-monitor-enumeration fixes that kept the shelf from rendering on high-DPI and
-multi-monitor setups.
+Nook now lives in the notification area, can start with Windows and ships as an
+installer and a portable zip. This release also includes the single shelf HWND
+that follows the source window's monitor, plus the DPI and monitor-enumeration
+fixes that kept the shelf from rendering on high-DPI and multi-monitor setups.
+
+### Added
+
+- **System tray icon.** Left-click toggles the dock, double-click shows it, and
+  the right-click menu offers Show Dock, Hide Dock, Settings, Restore All
+  Windows and Exit Nook. The icon is restored if Explorer restarts.
+- **Single instance.** Starting Nook while it is already running shows the
+  existing dock instead of starting a second copy.
+- **Start with Windows.** New **Settings > General** page with a toggle, off by
+  default. It registers the running `Nook.exe` in the current user's startup
+  list (no administrator rights), honours an entry disabled in Task Manager,
+  and refuses temporary, network and removable locations.
+- **Windows installer** (`Nook-Setup-<version>.exe`, Inno Setup). Per-user or
+  all-users install, Start menu entry, optional desktop shortcut, in-place
+  upgrades, and a running Nook is closed (restoring its windows) first. Settings
+  are kept on uninstall unless you choose to delete them.
+- **Portable zip** (`Nook-Portable-<version>.zip`), self-contained for
+  win-x64.
 
 ### Fixed
 
@@ -33,6 +52,14 @@ multi-monitor setups.
 
 ### Changed
 
+- **Alt+F4 on the dock hides it** instead of ending Nook; use Exit Nook in the
+  tray menu to quit.
+- **Standalone helper executables.** `liveshelf-agent.exe` and
+  `liveshelf-bridge.exe` are now published as single files; the previous publish
+  shipped them without their runtime files, so they could not start.
+- **Release workflow** builds and verifies both packages, test-installs and
+  uninstalls the installer, and publishes a GitHub Release only for `v*` tag
+  pushes. CI can also be run manually.
 - **Transactional shelving flow** (placeholder card → DWM register →
   verify card bounds + DWM HRESULTs → park source) now drives a single shelf
   HWND. The source window is only parked after the card and live-preview
