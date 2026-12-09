@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  # Manual runs build and verify the packages without creating a release.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version"
+        default: "0.2.0"
 
 permissions:
   contents: write
@@ -31,88 +37,52 @@ jobs:
       - name: Smoke tests
         run: dotnet run --configuration Release --project tests\LiveShelf.SmokeTests\LiveShelf.SmokeTests.csproj
 
-      - name: Publish win-x64
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup installation failed" }
+          }
+
+      - name: Build and verify packages
         shell: pwsh
         env:
-          RELEASE_VERSION: ${{ github.ref_name }}
+          TAG_OR_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
         run: |
-          $version = $env:RELEASE_VERSION.TrimStart("v");
-          dotnet publish src\LiveShelf\LiveShelf.csproj `
-          --configuration Release `
-          --runtime win-x64 `
-          --self-contained true `
-          -p:Version="$version" `
-          -p:PublishDir="${{ github.workspace }}\artifacts\publish\Nook-win-x64\"
+          $version = $env:TAG_OR_INPUT.TrimStart("v")
+          .\packaging\package.ps1 -Version $version
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Verify package contents
+      - name: Verify installer install and uninstall
         shell: pwsh
         run: |
-          $publish = Join-Path $env:GITHUB_WORKSPACE "artifacts\publish\Nook-win-x64"
-          foreach ($name in @("Nook.exe", "liveshelf-agent.exe", "liveshelf-bridge.exe")) {
-            $path = Join-Path $publish $name
-            if (!(Test-Path -LiteralPath $path)) {
-              throw "Missing release file: $name"
-            }
+          $dir = Join-Path $env:RUNNER_TEMP "NookInstall"
+          $setup = "artifacts\Nook-Setup-$env:VERSION.exe"
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/CURRENTUSER", "/DIR=$dir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Setup failed with exit code $($p.ExitCode)" }
+          foreach ($name in "Nook.exe", "liveshelf-agent.exe", "liveshelf-bridge.exe", "unins000.exe") {
+            if (!(Test-Path -LiteralPath (Join-Path $dir $name))) { throw "Not installed: $name" }
           }
-          if (Get-ChildItem -LiteralPath $publish -Filter *.pdb -Recurse) {
-            throw "Release package should not contain PDB files"
-          }
-          foreach ($name in @("createdump.exe", "mscordbi.dll", "mscordaccore.dll")) {
-            if (Test-Path -LiteralPath (Join-Path $publish $name)) {
-              throw "Release package should not contain diagnostic runtime file: $name"
-            }
-          }
-          foreach ($culture in @("cs", "de", "es", "fr", "it", "ja", "ko", "pl", "pt-BR", "ru", "tr", "zh-Hans", "zh-Hant")) {
-            if (Test-Path -LiteralPath (Join-Path $publish $culture)) {
-              throw "Release package should not contain unused satellite resource directory: $culture"
-            }
-          }
-          $expectedVersion = "${{ github.ref_name }}".TrimStart("v")
-          $versionInfo = (Get-Item (Join-Path $publish "Nook.exe")).VersionInfo
-          $actualVersion = $versionInfo.ProductVersion
-          if ($actualVersion -notlike "$expectedVersion*") {
-            throw "Nook.exe version '$actualVersion' does not match tag '$expectedVersion'"
-          }
-          if ($versionInfo.ProductName -ne "Nook") {
-            throw "Nook.exe ProductName '$($versionInfo.ProductName)' does not match 'Nook'"
-          }
-
-      - name: Zip package
-        shell: pwsh
-        run: |
-          $tag = "${{ github.ref_name }}"
-          $publish = Join-Path $env:GITHUB_WORKSPACE "artifacts\publish\Nook-win-x64"
-          $zip = Join-Path $env:GITHUB_WORKSPACE "artifacts\Nook-$tag-win-x64.zip"
-          Compress-Archive -Path (Join-Path $publish "*") -DestinationPath $zip -Force
-          if (!(Test-Path -LiteralPath $zip)) {
-            throw "Release zip was not created"
-          }
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zipEntries = [System.IO.Compression.ZipFile]::OpenRead($zip)
-          try {
-            $entryNames = $zipEntries.Entries | ForEach-Object { $_.FullName.Replace("/", "\") }
-            foreach ($name in @("Nook.exe", "liveshelf-agent.exe", "liveshelf-bridge.exe")) {
-              if ($entryNames -notcontains $name) {
-                throw "Release zip missing: $name"
-              }
-            }
-          }
-          finally {
-            $zipEntries.Dispose()
-          }
-          "RELEASE_ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $p = Start-Process (Join-Path $dir "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Uninstall failed with exit code $($p.ExitCode)" }
+          Start-Sleep -Seconds 5
+          if (Test-Path -LiteralPath (Join-Path $dir "Nook.exe")) { throw "Uninstall left Nook.exe behind" }
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v7
         with:
-          name: Nook-${{ github.ref_name }}-win-x64
-          path: ${{ env.RELEASE_ZIP }}
+          name: Nook-${{ env.VERSION }}-win-x64
+          path: |
+            artifacts/Nook-Setup-${{ env.VERSION }}.exe
+            artifacts/Nook-Portable-${{ env.VERSION }}.zip
 
       - name: Create GitHub Release
+        if: github.event_name == 'push'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" "$env:RELEASE_ZIP" `
+          gh release create "${{ github.ref_name }}" "artifacts\Nook-Setup-$env:VERSION.exe" "artifacts\Nook-Portable-$env:VERSION.zip" `
             --title "Nook ${{ github.ref_name }}" `
-            --notes "Windows x64 self-contained beta build. Download the zip, extract it, and run Nook.exe. This beta is not code-signed, so Windows SmartScreen may warn on first launch."
+            --notes "Windows x64 self-contained beta build. Run the Setup program, or extract the portable zip and run Nook.exe. This beta is not code-signed, so Windows SmartScreen may warn on first launch."
