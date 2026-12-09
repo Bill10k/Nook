@@ -7,6 +7,8 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
+    <!-- Only for the tray icon (NotifyIcon). -->
+    <UseWindowsForms>true</UseWindowsForms>
     <AssemblyName>Nook</AssemblyName>
     <Version>0.2.0</Version>
     <AssemblyTitle>Nook</AssemblyTitle>
@@ -31,6 +33,11 @@
     <Resource Include="..\..\assets\icon\nook-256.png">
       <Link>Assets\nook-256.png</Link>
     </Resource>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Remove="System.Drawing" />
+    <Using Remove="System.Windows.Forms" />
   </ItemGroup>
 
   <ItemGroup>

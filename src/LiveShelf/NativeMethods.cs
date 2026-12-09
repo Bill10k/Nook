@@ -10,6 +10,8 @@ internal static class NativeMethods
     internal const int WM_HOTKEY = 0x0312;
     internal const int WM_NCHITTEST = 0x0084;
     internal const int WM_DISPLAYCHANGE = 0x007E;
+    internal const int WM_SYSCOMMAND = 0x0112;
+    internal const int SC_CLOSE = 0xF060;
     internal const int WM_DPICHANGED = 0x02E0;
     internal const int WM_CLOSE = 0x0010;
     internal const int WM_SETFOCUS = 0x0007;

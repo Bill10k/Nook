@@ -699,6 +699,14 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             return new IntPtr(inside ? NativeMethods.HTCLIENT : NativeMethods.HTTRANSPARENT);
         }
 
+        // Alt+F4 on the dock hides it; only Exit ends Nook.
+        if (msg == NativeMethods.WM_SYSCOMMAND && (wParam.ToInt64() & 0xFFF0) == NativeMethods.SC_CLOSE)
+        {
+            handled = true;
+            SetShelfHidden(true);
+            return IntPtr.Zero;
+        }
+
         if (msg == NativeMethods.WM_DISPLAYCHANGE)
         {
             _coordinator.RefreshMonitors();
@@ -1464,7 +1472,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     // preview), then App.OnExit disposes the coordinator, which restores every window and releases thumbnails.
     private void ExitMenuItem_Click(object sender, RoutedEventArgs e) => Application.Current.Shutdown();
 
-    private void RestoreAllShelvedWindows()
+    internal void RestoreAllShelvedWindows()
     {
         AbandonPeek();
         ClearHoverPreviewImmediate();
@@ -1928,7 +1936,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
     }
 
-    private void SetShelfHidden(bool hidden)
+    internal void SetShelfHidden(bool hidden)
     {
         if (_isShelfHidden == hidden)
         {
@@ -1952,6 +1960,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     }
 
     private bool ShouldShowDock => Items.Count > 0 && !_isShelfHidden;
+
+    internal bool IsDockShown => ShouldShowDock;
 
     private void SetWindowThumbnailsVisible(bool visible)
     {

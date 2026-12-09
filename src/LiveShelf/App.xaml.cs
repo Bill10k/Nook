@@ -20,6 +20,8 @@ public partial class App : Application
     internal static ImageSource WindowIcon => CachedWindowIcon.Value;
 
     private MultiMonitorShelfManager? _coordinator;
+    private SingleInstance? _instance;
+    private TrayIcon? _tray;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -29,10 +31,23 @@ public partial class App : Application
         AppDomain.CurrentDomain.UnhandledException += CurrentDomain_UnhandledException;
         TaskScheduler.UnobservedTaskException += TaskScheduler_UnobservedTaskException;
 
+        // Must come first: a second instance would otherwise restore the first one's shelved windows.
+        _instance = SingleInstance.TryAcquire();
+        if (_instance is null)
+        {
+            SingleInstance.SignalShow();
+            Shutdown();
+            return;
+        }
+
         ShelvedWindowRegistry.RestoreRegisteredWindows();
         SettingsService.Initialize();
         _coordinator = new MultiMonitorShelfManager();
         _coordinator.Start();
+        _tray = new TrayIcon(_coordinator.Window!);
+        _instance.Listen(
+            () => Dispatcher.BeginInvoke(() => _tray?.ShowDock()),
+            () => Dispatcher.BeginInvoke(() => Shutdown())); // the installer signals this
     }
 
     private static void App_DispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
@@ -85,6 +100,8 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _tray?.Dispose();
+        _tray = null;
         _coordinator?.Dispose();
 
         base.OnExit(e);

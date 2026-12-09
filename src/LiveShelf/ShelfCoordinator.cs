@@ -12,6 +12,8 @@ internal sealed class MultiMonitorShelfManager : IDisposable
 
     internal WindowShelver? Shelver { get; private set; }
 
+    internal MainWindow? Window => _window;
+
     internal void Start()
     {
         SystemEvents.DisplaySettingsChanged += SystemEvents_DisplaySettingsChanged;
