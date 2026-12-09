@@ -8,6 +8,7 @@ public partial class SettingsWindow : Window
     private static SettingsWindow? _open;
 
     private readonly MainWindow _dock;
+    private readonly StartupRegistration _startup = new(Environment.ProcessPath);
     private bool _loading = true;
 
     private SettingsWindow(MainWindow dock)
@@ -33,9 +34,33 @@ public partial class SettingsWindow : Window
     internal static void ShowFor(MainWindow dock)
     {
         _open ??= new SettingsWindow(dock);
+        _open.ShowStartupState(error: null);
         _open.Show();
         _open.WindowState = WindowState.Normal;
         _open.Activate();
+    }
+
+    // Not part of NookSettings: the registry is read each time, so the box shows what Windows will really do.
+    private void ShowStartupState(string? error)
+    {
+        var state = _startup.Read();
+        var wasLoading = _loading;
+        _loading = true;
+        StartupCheck.IsChecked = state.Enabled;
+        _loading = wasLoading;
+
+        StartupStatus.Text = error ?? (state.OtherPath is { } other
+            ? $"Windows starts a different copy of Nook: {other}. Turn this off and on again to start this one."
+            : string.Empty);
+        StartupStatus.Visibility = StartupStatus.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void Startup_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_loading)
+        {
+            ShowStartupState(_startup.Set(StartupCheck.IsChecked == true));
+        }
     }
 
     private void LoadControls(NookSettings s)

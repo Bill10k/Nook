@@ -55,6 +55,8 @@
              Link="DockTheme.cs" />
     <Compile Include="..\..\src\LiveShelf\CrashLogger.cs"
              Link="CrashLogger.cs" />
+    <Compile Include="..\..\src\LiveShelf\StartupRegistration.cs"
+             Link="StartupRegistration.cs" />
   </ItemGroup>
 
 </Project>

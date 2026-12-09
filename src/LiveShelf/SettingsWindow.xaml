@@ -52,6 +52,7 @@
 
         <ListBox x:Name="Nav" Background="#101317" BorderThickness="0" Padding="4,12"
                  SelectionChanged="Nav_SelectionChanged">
+            <ListBoxItem Content="General"/>
             <ListBoxItem Content="Appearance"/>
             <ListBoxItem Content="Behaviour"/>
             <ListBoxItem Content="Position and Display"/>
@@ -61,6 +62,13 @@
 
         <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto" Padding="22,18">
             <Grid x:Name="Pages">
+                <StackPanel>
+                    <TextBlock Text="General" Style="{StaticResource Heading}"/>
+                    <CheckBox x:Name="StartupCheck" Content="Start with Windows" Checked="Startup_Changed" Unchecked="Startup_Changed"/>
+                    <TextBlock Text="Automatically launch Nook when you sign in to Windows." Style="{StaticResource Note}"/>
+                    <TextBlock x:Name="StartupStatus" Style="{StaticResource Note}" Foreground="#F0B37E" Visibility="Collapsed"/>
+                </StackPanel>
+
                 <StackPanel>
                     <TextBlock Text="Appearance" Style="{StaticResource Heading}"/>
 

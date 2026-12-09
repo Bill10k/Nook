@@ -1,4 +1,6 @@
 using System.Reflection;
+using System.Security.AccessControl;
+using Microsoft.Win32;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -769,6 +771,7 @@ TestThemeApplication();
 TestRaiseWithoutActivating();
 TestDockAnchors();
 TestOfficialApplicationIconAssets();
+TestStartupRegistration();
 
 if (failures.Count > 0)
 {
@@ -1544,6 +1547,82 @@ static void TestRaiseWithoutActivating()
     }
 
     Console.WriteLine("Peek z-order tests passed.");
+}
+
+// Uses throwaway registry keys, never the real Run key.
+void TestStartupRegistration()
+{
+    const string root = @"Software\NookSmokeTest";
+    const string runPath = root + @"\Run";
+    const string approvedPath = root + @"\StartupApproved";
+    var folder = Path.Combine(AppContext.BaseDirectory, "startup test");
+    var exe = Path.Combine(folder, "copy a", "Nook.exe");
+    var otherExe = Path.Combine(folder, "copy b", "Nook.exe");
+    foreach (var path in new[] { exe, otherExe })
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, "stand-in");
+    }
+
+    Registry.CurrentUser.DeleteSubKeyTree(root, throwOnMissingSubKey: false);
+    try
+    {
+        using var run = Registry.CurrentUser.CreateSubKey(runPath);
+        run.SetValue("Unrelated", "\"C:\\other.exe\" /quiet");
+        var startup = new StartupRegistration(exe, runPath, approvedPath);
+
+        AssertTrue("startup is off until asked for", !startup.Read().Enabled);
+        AssertTrue("enabling startup succeeds", startup.Set(true) is null);
+        AssertTrue("startup command is the quoted running exe", (string?)run.GetValue("Nook") == $"\"{exe}\"");
+        AssertTrue("startup reads back as on, this copy", startup.Read() == new StartupState(true, null));
+
+        var second = new StartupRegistration(otherExe, runPath, approvedPath);
+        AssertTrue("another copy's entry is reported", second.Read() == new StartupState(true, exe));
+
+        using (var approved = Registry.CurrentUser.CreateSubKey(approvedPath))
+        {
+            approved.SetValue("Nook", new byte[] { 3, 0, 0, 0 }, RegistryValueKind.Binary);
+        }
+
+        AssertTrue("an entry switched off in Task Manager reads as off", !startup.Read().Enabled);
+        AssertTrue("turning it on again clears that mark", startup.Set(true) is null && startup.Read().Enabled);
+
+        AssertTrue("disabling startup succeeds", startup.Set(false) is null);
+        AssertTrue("only Nook's own entry is removed",
+            run.GetValue("Nook") is null && (string?)run.GetValue("Unrelated") == "\"C:\\other.exe\" /quiet");
+
+        run.SetValue("Nook", $"\"{Path.Combine(folder, "moved away", "Nook.exe")}\"");
+        AssertTrue("an entry for a missing exe reads as off", !startup.Read().Enabled);
+        run.DeleteValue("Nook");
+
+        var temporary = new StartupRegistration(Path.Combine(Path.GetTempPath(), "x", "Nook.exe"), runPath, approvedPath);
+        AssertTrue("a temporary folder is refused", temporary.Set(true) is not null && run.GetValue("Nook") is null);
+        var host = new StartupRegistration(@"C:\Program Files\dotnet\dotnet.exe", runPath, approvedPath);
+        AssertTrue("a host process is refused", host.Set(true) is not null && run.GetValue("Nook") is null);
+
+        var deny = new RegistryAccessRule(
+            System.Security.Principal.WindowsIdentity.GetCurrent().User!, RegistryRights.SetValue, AccessControlType.Deny);
+        var security = run.GetAccessControl();
+        security.AddAccessRule(deny);
+        run.SetAccessControl(security);
+        try
+        {
+            AssertTrue("a refused registry write is reported, not claimed as success",
+                startup.Set(true) is not null && !startup.Read().Enabled);
+        }
+        finally
+        {
+            security.RemoveAccessRule(deny);
+            run.SetAccessControl(security);
+        }
+    }
+    finally
+    {
+        Registry.CurrentUser.DeleteSubKeyTree(root, throwOnMissingSubKey: false);
+        Directory.Delete(folder, recursive: true);
+    }
+
+    Console.WriteLine("Startup registration tests passed.");
 }
 
 static void TestOfficialApplicationIconAssets()
