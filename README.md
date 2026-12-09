@@ -33,11 +33,15 @@ Live Shelf turns normal desktop windows into live task cards on a right-edge she
 
 ## Download
 
-Download the latest `LiveShelf-*-win-x64.zip` from [GitHub Releases](https://github.com/ebanez8/liveshelf/releases), extract it, and run:
+From [GitHub Releases](https://github.com/Bill10k/Nook/releases), either run `Nook-Setup-<version>.exe`, or extract `Nook-Portable-<version>.zip` and run:
 
 ```text
-LiveShelf.exe
+Nook.exe
 ```
+
+Nook stays in the notification area; click its icon to hide or show the dock, right-click it to open settings, restore everything, or exit.
+
+To launch Nook at sign-in, turn on **Settings > General > Start with Windows** (off by default). It registers the copy you are running, so turn it on again if you move a portable folder.
 
 The Windows x64 release is self-contained, so the .NET runtime does not need to be installed separately.
 
@@ -97,10 +101,10 @@ Run smoke tests:
 dotnet run --project tests\LiveShelf.SmokeTests\LiveShelf.SmokeTests.csproj
 ```
 
-Create a local release build:
+Create the installer and portable zip in `artifacts\` (needs [Inno Setup 6](https://jrsoftware.org/isdl.php); add `-SkipInstaller` for the zip only):
 
 ```powershell
-dotnet publish src\LiveShelf\LiveShelf.csproj -c Release -r win-x64 --self-contained true -p:PublishDir="$PWD\artifacts\publish\LiveShelf-win-x64\"
+powershell -ExecutionPolicy Bypass -File packaging\package.ps1 -Version 0.2.0
 ```
 
 ## Known Limits
